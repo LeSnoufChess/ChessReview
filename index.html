@@ -1282,27 +1282,71 @@ function retryList() {
   const c = userColor(R.G) || R.orient;
   return R.moves.map((m, i) => i).filter(i => R.hist[i].color === c && RETRY_CLS.includes(R.moves[i].cls) && R.evals[i]?.best);
 }
+// Une fois l'erreur trouvée (ou la solution vue), on peut continuer la partie depuis là pour voir la suite :
+// X.line = positions [avant le coup, après le bon coup, …suite jouée], X.li = celle affichée (◀ ▶ pour s'y déplacer).
 function startRetry() {
   const list = retryList(); if (!list.length) return;
-  R.var = null; R.retry = { list, k: 0, first: 0, found: 0, color: R.hist[list[0]].color };
+  R.var = null; R.retry = { list, k: 0, res: [], color: R.hist[list[0]].color };
   R.orient = R.retry.color; retryLoad();
   if (matchMedia('(max-width:860px)').matches) window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 function retryLoad() {
   const X = R.retry, i = X.list[X.k], h = i > 0 ? R.hist[i - 1] : null;
-  Object.assign(X, { i, fen: R.fens[i], last: h ? [h.from, h.to] : undefined, state: 'ask', tries: 0, hint: false, busy: false, shapes: [], msg: '' });
+  Object.assign(X, { i, fen: R.fens[i], last: h ? [h.from, h.to] : undefined, state: 'ask', tries: 0, hint: false, busy: false, sfBusy: false,
+                     shapes: [], msg: '', line: null, li: 0, play: false });
   R.ply = i; renderReview();
 }
+// résultat de chaque erreur, gardé au premier passage (revenir dessus avec ◀ Précédente ne le change pas, sauf si elle avait été passée)
+function retrySetRes(v) { const X = R.retry; if (!X.res[X.k] || X.res[X.k] === 'skip') X.res[X.k] = v; }
 function retryNext() { const X = R.retry; if (X.k + 1 < X.list.length) { X.k++; retryLoad(); } else { X.state = 'end'; renderReview(); } }
+function retryPrev() { const X = R.retry; if (X.k > 0) { X.k--; retryLoad(); } }
 function retryQuit() { R.retry = null; renderReview(); }
+// passe en « trouvé » : la ligne de suite démarre ici
+function retryDone(mv) {
+  const X = R.retry, i = X.i, h = i > 0 ? R.hist[i - 1] : null;
+  X.state = 'done'; X.li = 1;
+  X.line = [{ fen: R.fens[i], last: h ? [h.from, h.to] : undefined }, { fen: mv.after, last: [mv.from, mv.to], m: mv }];
+}
 function retryShowSolution() {
   const X = R.retry, e0 = R.evals[X.i], mv = tryMove(new Chess(R.fens[X.i]), e0.best); if (!mv) return;
-  Object.assign(X, { state: 'done', fen: mv.after, last: [mv.from, mv.to], shapes: [arrow(e0.best, 'green')], solved: false,
+  retrySetRes('sol'); retryDone(mv);
+  Object.assign(X, { shapes: [arrow(e0.best, 'green')],
     msg: `La solution était <b>${fig(mv.san)}</b> <span class="muted">(suite : ${sanSeq(R.fens[X.i], e0.pv, 4)})</span>.` });
   moveSound(mv, true); renderReview();
 }
+// « Jouer la position » : la partie continue depuis le bon coup, toi contre Stockfish
+function retryPlay() { const X = R.retry; X.play = true; renderReview(); retrySfMaybe(300); }
+// coup joué dans la suite (après avoir trouvé)
+function retryContMove(from, to) {
+  const X = R.retry, cur = X.line[X.li], mv = tryMove(new Chess(cur.fen), from + to + 'q');
+  if (!mv) return renderReview();
+  X.line.length = X.li + 1; X.line.push({ fen: mv.after, last: [mv.from, mv.to], m: mv }); X.li++;
+  moveSound(mv, mv.color === X.color); renderReview(); retrySfMaybe();
+}
+// Stockfish répond pour l'adversaire (partie lancée et on est au bout de la suite)
+async function retrySfMaybe(delay = 0) {
+  const X = R?.retry; if (!X || X.state !== 'done' || !X.play || X.sfBusy || X.li !== X.line.length - 1) return;
+  const p = X.line[X.li], ch = new Chess(p.fen); if (ch.turn() === X.color || ch.isGameOver()) return;
+  X.sfBusy = true; renderReview();
+  let ev = null; try { [ev] = await Promise.all([evalFen(p.fen), new Promise(r => setTimeout(r, delay))]); } catch {}
+  if (R?.retry !== X) return;
+  X.sfBusy = false; if (ev) p.ev = ev;
+  const still = X.state === 'done' && X.line?.[X.li] === p && X.li === X.line.length - 1;   // rien n'a bougé entre-temps
+  const mv = still && ev?.best && tryMove(new Chess(p.fen), ev.best);
+  if (mv) { X.line.push({ fen: mv.after, last: [mv.from, mv.to], m: mv }); X.li++; moveSound(mv, false); }
+  renderReview();
+}
+function retryNav(d) {
+  const X = R.retry; if (X.state !== 'done') return;
+  const n = X.line.length - 1, old = X.li;
+  X.li = Math.max(0, Math.min(n, d === 'first' ? 0 : d === 'last' ? n : old + d));
+  if (X.li === old) return;
+  if (X.li === old + 1) { const m = X.line[X.li].m; moveSound(m, m?.color === X.color); }
+  renderReview(); retrySfMaybe();
+}
 async function onRetryMove(from, to) {
-  const X = R.retry; if (X.state !== 'ask' || X.busy) return renderReview();
+  const X = R.retry; if (X.state === 'done' && X.play && !X.sfBusy) return retryContMove(from, to);
+  if (X.state !== 'ask' || X.busy) return renderReview();
   const i = X.i, fen0 = R.fens[i], ch = new Chess(fen0), mv = tryMove(ch, from + to + 'q');
   if (!mv) return renderReview();
   moveSound(mv, true);
@@ -1318,8 +1362,8 @@ async function onRetryMove(from, to) {
   }
   X.busy = false;
   if (ok) {
-    if (X.tries === 0 && !X.hint) X.first++;
-    X.found++; X.state = 'done'; X.solved = true; X.shapes = u === e0.best ? [] : [arrow(e0.best, 'green')]; play('correct');
+    retrySetRes(X.tries === 0 && !X.hint ? 'first' : 'found'); retryDone(mv);
+    X.shapes = u === e0.best ? [] : [arrow(e0.best, 'green')]; play('correct');
     X.msg = `✓ <b>Bien vu : ${fig(mv.san)}</b>` + (u === e0.best ? ' — c\'est le meilleur coup.' : ` — très bon aussi (Stockfish préférait ${fig(bestSan)}, en vert).`);
     renderReview();
   } else {
@@ -1331,29 +1375,48 @@ async function onRetryMove(from, to) {
   }
 }
 function renderRetry() {
-  const X = R.retry, ch = new Chess(X.fen), moving = X.state === 'ask' && !X.busy;
-  rcg.set({ fen: X.fen, orientation: cname(R.orient), turnColor: cname(ch.turn()), lastMove: X.last, check: ch.inCheck(),
-            movable: { color: moving ? cname(X.color) : undefined, dests: moving ? dests(ch) : new Map() }, drawable: { autoShapes: X.shapes } });
-  drawPbars('r', R.orient, playersOf(R.G), clockAt(R.C, R.colors, X.i), ch.turn(), X.fen);
-  setBar('rBar', R.fens[X.i], R.evals[X.i], R.orient, X.state === 'ask');   // évaluation cachée tant qu'on cherche
+  const X = R.retry, done = X.state === 'done', P = done ? X.line[X.li] : { fen: X.fen, last: X.last }, ch = new Chess(P.fen);
+  const over = ch.isGameOver();
+  // qui peut bouger : pendant la recherche, ton camp ; après « Jouer la position », ton camp quand c'est ton tour (Stockfish joue l'autre)
+  // (la position de l'erreur, X.li = 0, se regarde seulement : flèches rouge = coup de la partie, verte = meilleur)
+  const mover = X.state === 'ask' ? (X.busy ? null : X.color)
+            : done && X.play && X.li > 0 && !X.sfBusy && !over && ch.turn() === X.color ? X.color : null;
+  const g = R.hist[X.i], shapes = !done ? X.shapes : X.li === 0 ? [arrow(uciOf(g), 'red'), arrow(R.evals[X.i].best, 'green')] : X.li === 1 ? X.shapes : [];
+  rcg.set({ fen: P.fen, orientation: cname(R.orient), turnColor: cname(ch.turn()), lastMove: P.last, check: ch.inCheck(),
+            movable: { color: mover ? cname(mover) : undefined, dests: mover ? dests(ch) : new Map() }, drawable: { autoShapes: shapes } });
+  drawPbars('r', R.orient, playersOf(R.G), clockAt(R.C, R.colors, X.i), ch.turn(), P.fen);
+  // barre d'évaluation : cachée tant qu'on cherche ; ensuite celle de la position affichée (calculée à la demande)
+  if (X.state === 'ask') setBar('rBar', R.fens[X.i], null, R.orient, true);
+  else if (done && X.li === 0) setBar('rBar', R.fens[X.i], R.evals[X.i], R.orient);
+  else if (done && !over) {
+    if (P.ev) setBar('rBar', P.fen, P.ev, R.orient);
+    else evalFen(P.fen).then(ev => { P.ev = ev; if (R?.retry === X && X.line?.[X.li] === P) setBar('rBar', P.fen, ev, R.orient); }).catch(() => {});
+  }
   $('#rBadge').classList.add('hidden'); $('#rBack').classList.add('hidden');
-  const n = X.list.length, h = R.hist[X.i], m = R.moves[X.i], btn = (act, txt, cls = '') => `<button class="small ${cls}" data-act="${act}">${txt}</button>`;
+  const n = X.list.length, h = R.hist[X.i], m = R.moves[X.i], btn = (act, txt, cls = '', tip = '') => `<button class="small ${cls}" data-act="${act}"${tip ? ` title="${tip}"` : ''}>${txt}</button>`;
+  const quit = btn('quit', '✕ Quitter', '', 'Quitter « Rejouer mes erreurs » et revenir à l\'analyse de la partie');
   let s;
   if (X.state === 'end') {
-    s = `<b>🎯 Terminé !</b><br>${X.first} / ${n} trouvée${X.first > 1 ? 's' : ''} du premier coup, ${X.found} / ${n} en tout.`
-      + `<br><span class="muted">${X.first === n ? 'Parfait, aucune erreur ne t\'a résisté.' : 'Les positions ratées peuvent être ajoutées à tes exos pour les revoir.'}</span>`
-      + `<div class="btns" style="margin-top:8px">${btn('again', '↺ Recommencer')}${btn('quit', '↩ Revenir à l\'analyse', 'primary')}</div>`;
+    const first = X.res.filter(r => r === 'first').length, found = X.res.filter(r => r === 'first' || r === 'found').length;
+    s = `<b>🎯 Terminé !</b><br>${first} / ${n} trouvée${first > 1 ? 's' : ''} du premier coup, ${found} / ${n} en tout.`
+      + `<br><span class="muted">${first === n ? 'Parfait, aucune erreur ne t\'a résisté.' : 'Les positions ratées peuvent être ajoutées à tes exos pour les revoir.'}</span>`
+      + `<div class="btns" style="margin-top:8px">${btn('prev2', '◀ Revoir la dernière')}${btn('again', '↺ Recommencer')}${btn('quit', '↩ Retour à l\'analyse', 'primary')}</div>`;
   } else {
     s = `<b>🎯 Erreur ${X.k + 1} / ${n}</b> <span class="muted">— coup ${moveLabel(X.i)}</span>`
       + `<br>Dans la partie, tu as joué ${icon(m.cls)} <b>${fig(h.san)}</b> <span class="muted">(${CLS[m.cls].label.toLowerCase()}, −${m.drop.toFixed(0)} %)</span>.`
       + (X.state === 'ask' ? `<br>Trouve mieux pour les ${X.color === 'w' ? 'Blancs' : 'Noirs'}.` : '')
       + (X.msg ? `<div style="margin-top:6px">${X.msg}</div>` : '');
-    if (X.state === 'done') {
+    if (done) {
       let why = []; try { why = explainMove(R, X.i).filter(x => !/^L'évaluation/.test(x)); } catch {}
       if (why.length) s += `<div class="muted" style="margin-top:6px">Pourquoi ${fig(h.san)} était une erreur :</div><ul class="why">${why.map(x => `<li>${x}</li>`).join('')}</ul>`;
-      s += `<div class="btns" style="margin-top:8px">${btn('add', '➕ Ajouter à mes exos')}${btn('next', X.k + 1 < n ? 'Suivante ▶' : 'Voir le bilan ▶', 'primary')}</div>`;
+      if (X.play && over && X.li === X.line.length - 1)
+        s += `<div style="margin-top:6px"><b>${ch.isCheckmate() ? (ch.turn() === X.color ? 'Échec et mat : Stockfish gagne.' : 'Échec et mat : tu gagnes !') : 'Partie nulle.'}</b></div>`;
+      // un seul bouton : « Jouer la position » lance la partie contre Stockfish, puis devient « Recommencer » (retour à l'erreur, à retrouver)
+      const playBtn = X.play ? btn('restart', '↺ Recommencer', '', 'Arrête la partie contre Stockfish et remet cette erreur à son départ')
+                             : btn('play', '♟ Jouer la position', '', 'Continue la partie d\'ici : tu joues ton camp, Stockfish joue l\'adversaire');
+      s += `<div class="btns" style="margin-top:8px">${playBtn}${btn('add', '➕ Ajouter à mes exos')}${btn('next', X.k + 1 < n ? 'Suivante ▶' : 'Voir le bilan ▶', 'primary')}</div>`;
     } else s += `<div class="btns" style="margin-top:8px">${btn('hint', '💡 Indice')}${btn('sol', '👁 Solution')}${btn('skip', 'Passer ▶')}</div>`;
-    s += `<div style="margin-top:6px">${btn('quit', '✕ Arrêter')}</div>`;
+    s += `<div class="btns" style="margin-top:6px">${X.k > 0 ? btn('prev', '◀ Précédente') : ''}${quit}</div>`;
   }
   $('#rComment').innerHTML = s;
   $('#rMoves').querySelectorAll('.m.on').forEach(e => e.classList.remove('on'));
@@ -1364,7 +1427,11 @@ $('#rComment').addEventListener('click', e => {
   if (act === 'quit') retryQuit();
   else if (act === 'again') startRetry();
   else if (act === 'next') retryNext();
-  else if (act === 'skip') retryNext();
+  else if (act === 'skip') { retrySetRes('skip'); retryNext(); }
+  else if (act === 'prev') retryPrev();
+  else if (act === 'prev2') { X.k = X.list.length - 1; retryLoad(); }
+  else if (act === 'play') retryPlay();
+  else if (act === 'restart') retryLoad();
   else if (act === 'sol') retryShowSolution();
   else if (act === 'hint') { X.hint = true; const b = R.evals[X.i].best; X.shapes = [{ orig: b.slice(0, 2), brush: 'yellow' }]; X.msg = '💡 La pièce à jouer est entourée en jaune.'; renderReview(); }
   else if (act === 'add') { const keep = R.retry; R.retry = null; R.ply = keep.i; $('#rAdd').onclick(); R.retry = keep; }
@@ -1373,7 +1440,7 @@ $('#rRetryGo').onclick = startRetry;
 
 function rNav(d) {
   if (!R) return;
-  if (R.retry) { if (d === 1 && R.retry.state === 'done') retryNext(); return; }   // pendant l'exercice, ▶ = erreur suivante
+  if (R.retry) { retryNav(d); return; }   // pendant l'exercice, ◀ ▶ parcourent la suite jouée après le bon coup
   if (R.sandbox) {   // partie libre : on se déplace dans ses propres coups
     if (R.sbBusy) return;
     const n = R.var.pos.length - 1, old = R.var.i;
