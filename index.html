@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#312e2b">
-<title>Coach d'échecs — analyse, banque d'exos</title>
+<title>Chess.review — analyse, banque d'exos</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/chessground@9.2.1/assets/chessground.base.css">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/chessground@9.2.1/assets/chessground.cburnett.css">
 <style>
@@ -131,6 +131,7 @@
 
   /* liste de parties */
   .glist { max-height:260px; overflow-y:auto; }
+  .sbox { padding-bottom:10px; border-bottom:1px solid var(--line); margin-bottom:8px; }
   .grow { display:grid; grid-template-columns:62px 1fr auto 44px; gap:6px; padding:6px; border-radius:4px; cursor:pointer; font-size:13px; align-items:center; }
   .grow:hover { background:var(--panel2); } .grow.on { background:#3d4a2d; }
   .win { color:var(--green); } .loss { color:var(--red); } .draw { color:var(--muted); }
@@ -247,7 +248,7 @@
 </head>
 <body>
 <header id="top">
-  <span class="logo">♞ <b>Coach<span>.local</span></b></span>
+  <span class="logo">♞ <b>Chess<span>.review</span></b></span>
   <input id="user" placeholder="Ton pseudo chess.com" autocomplete="off" autocapitalize="off" spellcheck="false">
   <span class="sp"></span>
   <button class="icon" id="mute" title="Son">🔊</button>
@@ -316,7 +317,10 @@
     <!-- 1. ANALYSE -->
     <div class="pane on" data-tab="review">
       <details class="card" id="rPick" open>
-        <summary>Choisir une partie</summary>
+        <summary>Choisir une partie, ou jouer</summary>
+        <div class="row sbox"><button class="small" id="sbGo">♟ Partie libre</button>
+          <select id="sbVs"><option value="">je joue les 2 camps</option><option value="b">contre Stockfish, j'ai les Blancs</option><option value="w">contre Stockfish, j'ai les Noirs</option></select>
+          <select id="sbLvl" title="Niveau de Stockfish"></select></div>
         <div class="row"><button class="primary small" id="rLoadGames">Charger mes dernières parties</button>
           <select id="rN"><option>20</option><option>50</option><option>100</option><option>500</option><option value="9999">Max</option></select></div>
         <div class="glist" id="rGames"></div>
@@ -330,6 +334,7 @@
         <div class="row">
           <label><input type="checkbox" id="rArrow" checked> Flèche du meilleur coup</label>
           <button class="small hidden" id="rBack">↩ Revenir à la partie</button>
+          <label title="Quand tu joues un coup sur l'échiquier, Stockfish répond pour le camp du haut (retourne l'échiquier pour changer de camp)"><input type="checkbox" id="rSf"> Stockfish joue l'adversaire</label>
         </div>
         <button class="primary" id="rAdd" style="width:100%">➕ Ajouter cette position à mes exos</button>
       </div>
@@ -354,9 +359,9 @@
       <div class="card">
         <div class="btns"><button id="tHint">💡 Indice</button><button id="tSol">Solution</button><button id="tGame">Coup de la partie</button></div>
         <div class="mlist" id="tMoves" style="margin-top:10px"></div>
-        <label style="display:block;margin-top:6px"><input type="checkbox" id="sfReply" checked> Après l'exo, Stockfish joue l'adversaire</label>
+        <label style="display:block;margin-top:6px"><input type="checkbox" id="sfReply"> Après l'exo, Stockfish joue l'adversaire</label>
         <label style="display:block;margin-top:2px" title="Dans un exo de mat, l'adversaire choisit au hasard parmi ses défenses (qui perdent toutes), au lieu de jouer toujours la même. « Recommencer » donne donc souvent une autre suite."><input type="checkbox" id="mixDef" checked> Mats : l'adversaire varie ses défenses</label>
-        <div class="btns" style="margin-top:10px"><button id="tPrev">◀ Exo</button><button id="tRetry">↺ Recommencer</button><button class="primary" id="tNext">Exo suivant ▶</button></div>
+        <div class="btns" style="margin-top:10px"><button id="tPrev" title="Un exo au hasard parmi ceux du filtre (sans répéter tant que tous n'ont pas été tirés)">🔀 Au hasard</button><button id="tRetry">↺ Recommencer</button><button class="primary" id="tNext">Exo suivant ▶</button></div>
       </div>
       <div class="hidden" id="tGameCard">
         <div class="card" style="border-bottom:none;padding-bottom:6px"><h3 style="margin:0">Coups de la partie</h3>
@@ -490,16 +495,18 @@ class Engine {
   }
   async init() { this.send('uci'); await this.wait(l => l === 'uciok'); this.send('setoption name Hash value 32'); this.send('isready'); await this.wait(l => l === 'readyok'); }
   // mpv = 2 : Stockfish donne aussi son 2e meilleur coup (sert à repérer le « seul bon coup »)
-  analyse(fen, depth, urgent = false, mpv = 1) {
-    return new Promise((res, rej) => { const job = { fen, depth, mpv, res, rej }; urgent ? this.jobs.unshift(job) : this.jobs.push(job); this.pump(); });
+  // skill = niveau de jeu de Stockfish (0 à 20) ; 20 pour toutes les analyses
+  analyse(fen, depth, urgent = false, mpv = 1, skill = 20) {
+    return new Promise((res, rej) => { const job = { fen, depth, mpv, skill, res, rej }; urgent ? this.jobs.unshift(job) : this.jobs.push(job); this.pump(); });
   }
   async pump() {
     if (this.busy) return; const job = this.jobs.shift(); if (!job) return;
     this.busy = true;
-    try { await this.ready; job.res(await this.run(job.fen, job.depth, job.mpv)); } catch (e) { job.rej(e); }
+    try { await this.ready; job.res(await this.run(job.fen, job.depth, job.mpv, job.skill)); } catch (e) { job.rej(e); }
     this.busy = false; this.pump();
   }
-  async run(fen, depth, mpv = 1) {
+  async run(fen, depth, mpv = 1, skill = 20) {
+    if (skill !== this.skill) { this.send('setoption name Skill Level value ' + skill); this.skill = skill; }
     const res = [];
     const f = l => {
       if (!l.startsWith('info ') || !l.includes(' pv ') || / (lowerbound|upperbound) /.test(l)) return;
@@ -676,7 +683,7 @@ function capsHtml(fen, side) {
 let AV = {}; try { AV = JSON.parse(localStorage.getItem('coach3:av') || '{}'); } catch {}
 const avPending = new Map();
 function profile(name) {
-  const k = String(name || '').toLowerCase(); if (!k || k === 'blancs' || k === 'noirs') return null;
+  const k = String(name || '').toLowerCase(); if (!k || k === 'blancs' || k === 'noirs' || k === 'toi' || k.startsWith('stockfish')) return null;
   const c = AV[k]; if (c && Date.now() - c.t < 7 * 864e5) return c;
   if (!avPending.has(k)) avPending.set(k, fetch(`https://api.chess.com/pub/player/${encodeURIComponent(k)}`)
     .then(r => r.ok ? r.json() : {}).catch(() => null).then(j => {
@@ -952,6 +959,8 @@ function explainMove(A, i) {
       if (hang.length) out.push(`Laisse ${listFr(hang.map(pieceStr))} en prise.`);
       const ref = describeRefutation(fens[i + 1], e1.pv || [], op);
       if (ref) out.push(`Réponse : ${ref}.`);
+      // rien de concret trouvé : on montre au moins ce que l'adversaire peut faire maintenant
+      else if (!hang.length && !(e0.mate > 0) && e1.pv?.length) out.push(`Suite probable : ${sanSeq(fens[i + 1], e1.pv, 3)}.`);
     }
     out.push(`L'évaluation passe de ${whiteView(fens[i], e0).txt} à ${whiteView(fens[i + 1], e1).txt}.`);
   }
@@ -1048,7 +1057,7 @@ function renderReview() {
   if (R.var) lastMove = R.var.pos[R.var.i].lastMove;
   else if (R.ply > 0) { const h = R.hist[R.ply - 1]; lastMove = [h.from, h.to]; }
   rcg.set({ fen, orientation: cname(R.orient), turnColor: cname(ch.turn()), lastMove, check: ch.inCheck(),
-            movable: { color: ch.isGameOver() ? undefined : 'both', dests: dests(ch) }, drawable: { autoShapes: [] } });
+            movable: { color: ch.isGameOver() || R.sbBusy ? undefined : R.sandbox?.vs ? cname(other(R.sandbox.vs)) : 'both', dests: dests(ch) }, drawable: { autoShapes: [] } });
   drawPbars('r', R.orient, playersOf(R.G), clockAt(R.C, R.colors, R.ply), ch.turn(), fen);
   const showEval = e => {
     if (rFen() !== fen) return;
@@ -1064,9 +1073,20 @@ function renderReview() {
     bd.style.background = CLS[k].c; bd.innerHTML = CLS[k].ic; bd.classList.remove('hidden');
   } else bd.classList.add('hidden');
   const el = $('#rComment');
-  if (R.var) {
+  if (R.sandbox) {
+    const S = R.sandbox, L = SB_LVL[S.lvl];
+    let s = `<b>♟ Partie libre</b> ${S.vs ? `contre Stockfish <span class="muted">(${L.n})</span>` : '<span class="muted">(tu joues les deux camps)</span>'}`;
+    if (ch.isCheckmate()) s += `<br><b>Échec et mat</b> : ${ch.turn() === S.vs ? 'tu as gagné !' : S.vs ? 'Stockfish a gagné.' : (ch.turn() === 'w' ? 'les Noirs' : 'les Blancs') + ' gagnent.'}`;
+    else if (ch.isDraw()) s += '<br><b>Partie nulle</b>' + (ch.isStalemate() ? ' (pat).' : '.');
+    else if (R.sbBusy) s += '<br><span class="muted">Stockfish réfléchit…</span>';
+    else s += `<br><span class="muted">${S.vs && ch.turn() === S.vs ? 'Au tour de Stockfish (▶ ou bouge le curseur à la fin).' : 'À toi de jouer.'} ◀ ▶ pour revenir en arrière ; rejouer un autre coup efface la suite.</span>`;
+    el.innerHTML = s;
+  } else if (R.var) {
     const sans = R.var.pos.slice(1, R.var.i + 1).map((p, j) => (p.color === 'w' || j === 0 ? `${p.no}${p.color === 'w' ? '.' : '…'} ` : '') + p.san);
-    el.innerHTML = `<b>Variante</b> (hors partie) : ${esc(sans.join(' ')) || '—'}`;
+    el.innerHTML = `<b>Variante</b> (hors partie) : ${esc(sans.join(' ')) || '—'}`
+      + (R.sbBusy ? '<br><span class="muted">Stockfish réfléchit…</span>' : '')
+      + (ch.isCheckmate() ? '<br><b>Échec et mat.</b>' : ch.isDraw() ? '<br><b>Nulle.</b>' : '')
+      + '<br><span class="muted">« Revenir à la partie » pour retrouver les coups joués.</span>';
   } else if (R.ply === 0) {
     el.innerHTML = 'Début de la partie. Avance avec ▶ ou les flèches du clavier.';
   } else {
@@ -1078,7 +1098,15 @@ function renderReview() {
     if (R.spent) s += `<br><span class="muted">⏱ Joué en ${fmtSpent(R.spent[i])}, il restait ${fmtClock(R.C.clk[i])}.</span>`;
     el.innerHTML = s;
   }
-  $('#rBack').classList.toggle('hidden', !R.var);
+  $('#rBack').classList.toggle('hidden', !R.var || !!R.sandbox);
+  $('#rSf').parentElement.classList.toggle('hidden', !!R.sandbox);
+  if (R.sandbox) {   // liste des coups de la partie libre
+    const P = R.var.pos.slice(1);
+    $('#rMoves').innerHTML = P.length ? moveListHtml({ san: P.map(p => p.san), color: P.map(p => p.color), no: P.map(p => p.no), cur: R.var.i }) : '<p class="muted" style="margin:8px 14px">Aucun coup joué.</p>';
+    $('#rMoves').querySelectorAll('.m').forEach(s => s.onclick = () => { if (!R.sbBusy) { R.var.i = +s.dataset.p; renderReview(); } });
+    scrollInto($('#rMoves .m.on'), $('#rMoves'));
+    return;
+  }
   $('#rMoves').querySelectorAll('.m.on').forEach(s => s.classList.remove('on'));
   if (!R.var) { const cur = $(`#rMoves .m[data-p="${R.ply}"]`); cur?.classList.add('on'); scrollInto(cur, $('#rMoves')); }
   const cr = $('#rCursor'); if (cr) cr.style.left = (100 * R.ply / Math.max(1, R.fens.length - 1)) + '%';
@@ -1100,10 +1128,74 @@ function onReviewMove(from, to) {
   R.var.pos.splice(R.var.i + 1);
   R.var.pos.push({ fen: ch.fen(), lastMove: [mv.from, mv.to], san: mv.san, color: mv.color, no: moveNoOf(fen) });
   R.var.i++; renderReview();
+  sbMaybeMove(); rMaybeReply();
+}
+
+// ======================= Partie libre (bac à sable) =======================
+const SB_LVL = { 1: { n: 'Débutant', skill: 0, depth: 2 }, 2: { n: 'Facile', skill: 4, depth: 5 }, 3: { n: 'Moyen', skill: 9, depth: 8 },
+                 4: { n: 'Fort', skill: 15, depth: 12 }, 5: { n: 'Maximum', skill: 20, depth: null } };
+$('#sbLvl').innerHTML = Object.entries(SB_LVL).map(([k, v]) => `<option value="${k}">${v.n}</option>`).join('');
+$('#sbLvl').value = localStorage.getItem('coach:sbLvl') || '3';
+$('#sbVs').value = localStorage.getItem('coach:sbVs') ?? 'b';
+$('#sbLvl').onchange = () => { localStorage.setItem('coach:sbLvl', $('#sbLvl').value); if (R?.sandbox) { R.sandbox.lvl = +$('#sbLvl').value; renderReview(); } };
+$('#sbVs').onchange = () => localStorage.setItem('coach:sbVs', $('#sbVs').value);
+function startSandbox(fen = START, vs = $('#sbVs').value || null) {
+  showTab('review');
+  const lvl = +$('#sbLvl').value, sf = `Stockfish · ${SB_LVL[lvl].n}`;
+  const name = c => vs ? (c === vs ? sf : ($('#user').value.trim() || 'Toi')) : (c === 'w' ? 'Blancs' : 'Noirs');
+  R = { sandbox: { vs, lvl }, G: { key: 'sandbox', url: '', date: new Date(), tc: '', eco: '', white: { name: name('w') }, black: { name: name('b') } },
+        hist: [], fens: [fen], evals: [null], moves: [], colors: [], C: null, spent: null, opening: '', ply: 0,
+        orient: vs ? other(vs) : new Chess(fen).turn(), var: { pos: [{ fen }], i: 0 } };
+  $('#rPick').open = false; $('#rInfo').classList.add('hidden');
+  ['#rCommentCard', '#rMovesCard'].forEach(s => $(s).classList.remove('hidden'));
+  status(vs ? `Partie contre Stockfish (${SB_LVL[lvl].n}).` : 'Partie libre : tu joues les deux camps.');
+  renderGameList(); renderReview(); sbMaybeMove();
+}
+// si c'est au tour de Stockfish, à la fin de la partie libre : il joue
+function sbMaybeMove() {
+  if (!R?.sandbox?.vs || R.sbBusy || R.var.i !== R.var.pos.length - 1) return;
+  const fen = rFen(), ch = new Chess(fen); if (ch.turn() !== R.sandbox.vs || ch.isGameOver()) return;
+  const L = SB_LVL[R.sandbox.lvl], me_ = R;
+  R.sbBusy = true; renderReview();
+  engReady().then(e => e.analyse(fen, L.depth || depthNow(), true, 1, L.skill)).catch(() => null).then(ev => {
+    if (R !== me_) return;
+    R.sbBusy = false;
+    const mv = ev?.best && rFen() === fen ? tryMove(new Chess(fen), ev.best) : null;
+    if (mv) { R.var.pos.splice(R.var.i + 1); R.var.pos.push({ fen: mv.after, lastMove: [mv.from, mv.to], san: mv.san, color: mv.color, no: moveNoOf(fen) }); R.var.i++; moveSound(mv, false); }
+    renderReview();
+  });
+}
+$('#sbGo').onclick = () => startSandbox();
+// analyse : quand on joue ses propres coups (variante), Stockfish peut répondre pour le camp du haut
+$('#rSf').checked = localStorage.getItem('coach:rSf') === '1';
+$('#rSf').onchange = () => { localStorage.setItem('coach:rSf', $('#rSf').checked ? '1' : '0'); rMaybeReply(true); };
+// start = la case vient d'être cochée ou l'échiquier retourné : si c'est au tour de Stockfish, il joue tout de suite,
+// même sur un coup de la partie (ça ouvre une variante)
+function rMaybeReply(start = false) {
+  if (!R || R.sandbox || !$('#rSf').checked || R.sbBusy) return;
+  if (R.var ? R.var.i !== R.var.pos.length - 1 : !start) return;
+  const fen = rFen(), ch = new Chess(fen); if (ch.turn() === R.orient || ch.isGameOver()) return;
+  if (!R.var) R.var = { pos: [{ fen }], i: 0 };
+  const me_ = R; R.sbBusy = true; renderReview();
+  engReady().then(e => e.analyse(fen, depthNow(), true)).catch(() => null).then(ev => {
+    if (R !== me_) return;
+    R.sbBusy = false;
+    const mv = ev?.best && R.var && rFen() === fen ? tryMove(new Chess(fen), ev.best) : null;
+    if (mv) { R.var.pos.splice(R.var.i + 1); R.var.pos.push({ fen: mv.after, lastMove: [mv.from, mv.to], san: mv.san, color: mv.color, no: moveNoOf(fen) }); R.var.i++; moveSound(mv, false); }
+    else if (R.var?.pos.length === 1) R.var = null;
+    renderReview();
+  });
 }
 
 function rNav(d) {
   if (!R) return;
+  if (R.sandbox) {   // partie libre : on se déplace dans ses propres coups
+    if (R.sbBusy) return;
+    const n = R.var.pos.length - 1, old = R.var.i;
+    R.var.i = Math.max(0, Math.min(n, d === 'first' ? 0 : d === 'last' ? n : old + d));
+    if (R.var.i === old + 1) moveSound(R.var.pos[R.var.i], R.var.pos[R.var.i].color !== R.sandbox.vs);
+    renderReview(); sbMaybeMove(); return;
+  }
   const self = c => c === (userColor(R.G) || R.orient);
   if (R.var) {
     if (d === -1) { if (R.var.i > 0) R.var.i--; else R.var = null; }
@@ -1181,10 +1273,16 @@ $('#dSave').onclick = async () => {
 const tcg = newBoard($('#bBoard'), { movable: { free: false, showDests: true, events: { after: (o, d) => onTrainMove(o, d) } } });
 let T = null, bOrder = [], bIdx = -1;
 drawPbars('t', 'w', null, null, 'w', START);
-$('#sfReply').checked = localStorage.getItem('coach2:sfReply') !== '0';
+$('#sfReply').checked = localStorage.getItem('coach2:sfReply') === '1';   // décochée par défaut
 $('#mixDef').checked = localStorage.getItem('coach:mixDef') !== '0';
 $('#mixDef').onchange = () => localStorage.setItem('coach:mixDef', $('#mixDef').checked ? '1' : '0');
-$('#sfReply').onchange = () => { localStorage.setItem('coach2:sfReply', $('#sfReply').checked ? '1' : '0'); tRender(); };
+$('#sfReply').onchange = () => {
+  localStorage.setItem('coach2:sfReply', $('#sfReply').checked ? '1' : '0'); tRender();
+  // cochée après l'exo alors que c'est au tour de l'adversaire : Stockfish joue tout de suite
+  if ($('#sfReply').checked && T?.mode === 'free' && !T.busy && T.gview == null && tAtEnd()) {
+    const ch = new Chess(tFen()); if (ch.turn() !== T.p.color && !ch.isGameOver()) tEngineReply();
+  }
+};
 
 function renderBank() {
   const themes = [...new Set(BANK.map(p => p.theme))];
@@ -1212,7 +1310,15 @@ function tGo(i) {
   if (matchMedia('(max-width:860px)').matches) window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 $('#tNext').onclick = () => tGo(bIdx + 1);
-$('#tPrev').onclick = () => tGo(bIdx - 1);
+// tirage au hasard : chaque exo du filtre sort une fois avant qu'un tirage recommence (jamais 2 fois de suite le même)
+const bDrawn = new Set();
+$('#tPrev').onclick = () => {
+  if (!bOrder.length) return tGo(0);
+  let pool = bOrder.filter(p => !bDrawn.has(p.id) && p.id !== T?.p.id);
+  if (!pool.length) { bDrawn.clear(); pool = bOrder.filter(p => p.id !== T?.p.id); if (!pool.length) pool = bOrder; }
+  const p = pool[Math.floor(Math.random() * pool.length)]; bDrawn.add(p.id);
+  tGo(bOrder.indexOf(p));
+};
 $('#tRetry').onclick = () => T && tStart(T.p);
 
 const tFen = () => T.pos[T.ply].fen;
@@ -1881,7 +1987,7 @@ async function syncNow(quiet = false) {
       const { bank, del } = mergeBanks(BANK, remote.bank || [], DEL, remote.del || {});
       const payload = JSON.stringify({ app: 'chess-coach', v: 1, saved: new Date().toISOString(), bank, del }, null, 1);
       const remoteSame = JSON.stringify([remote.bank || [], remote.del || {}]) === JSON.stringify([bank, del]);
-      if (!id) id = (await gh('/gists', { method: 'POST', body: JSON.stringify({ description: "Coach d'échecs — ma banque d'exos", public: false, files: { [GFILE]: { content: payload } } }) })).id;
+      if (!id) id = (await gh('/gists', { method: 'POST', body: JSON.stringify({ description: "Chess.review — ma banque d'exos", public: false, files: { [GFILE]: { content: payload } } }) })).id;
       else if (!remoteSame) await gh('/gists/' + id, { method: 'PATCH', body: JSON.stringify({ files: { [GFILE]: { content: payload } } }) });
       localStorage.setItem('coach:gistId', id);
       BANK = bank; DEL = del;
@@ -1921,7 +2027,7 @@ document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => showTab
 function nav(d) { if (curTab === 'review') rNav(d); else if (curTab === 'bank') tNav(d); }
 document.querySelectorAll('[data-nav]').forEach(b => b.onclick = () => nav(isNaN(+b.dataset.nav) ? b.dataset.nav : +b.dataset.nav));
 $('#flip').onclick = () => {
-  if (curTab === 'review' && R) { R.orient = other(R.orient); renderReview(); }
+  if (curTab === 'review' && R) { R.orient = other(R.orient); renderReview(); rMaybeReply(true); }
   else if (curTab === 'bank' && T) { T.orient = other(T.orient); tRender(); }
 };
 document.addEventListener('keydown', e => {
