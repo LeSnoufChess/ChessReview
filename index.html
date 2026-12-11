@@ -171,7 +171,7 @@
 
   /* entraînement */
   #tTurn { display:flex; align-items:center; gap:10px; font-size:18px; font-weight:800; }
-  #tTurn .sq { width:22px; height:22px; border-radius:4px; border:2px solid #888; flex:none; }
+  #tTurn .sq { width:22px; height:22px; border-radius:50%; border:2px solid #888; flex:none; }   /* rond : un carré vide ressemblait à une case à cocher */
   .pill { display:inline-block; margin-top:6px; padding:2px 10px; border-radius:12px; background:var(--panel2); font-size:13px; font-weight:700; }
   .pill.mate { background:#7a2e2a; }
   #tFb { min-height:56px; padding:12px 14px; }
@@ -189,6 +189,8 @@
   .chip { padding:4px 10px; border-radius:14px; background:var(--panel2); font-size:13px; cursor:pointer; font-weight:600; }
   .chip.on { background:var(--green); color:#fff; }
   .clist { display:flex; flex-direction:column; gap:6px; padding:10px 14px; }
+  /* le bandeau de la position choisie reste en haut pendant qu'on fait défiler la liste */
+  #sDetail { position:sticky; top:0; z-index:3; background:var(--panel); box-shadow:0 4px 8px -4px rgba(0,0,0,.6); }
   .cand { padding:8px 10px; border-radius:5px; background:var(--panel2); cursor:pointer; font-size:13px; }
   .cand.on { outline:2px solid var(--green); } .cand b { font-size:14px; }
   .cand .in { color:var(--green); font-weight:700; float:right; }
@@ -334,8 +336,9 @@
         <div class="row">
           <label><input type="checkbox" id="rArrow" checked> Flèche du meilleur coup</label>
           <button class="small hidden" id="rBack">↩ Revenir à la partie</button>
-          <label title="Quand tu joues un coup sur l'échiquier, Stockfish répond pour le camp du haut (retourne l'échiquier pour changer de camp)"><input type="checkbox" id="rSf"> Stockfish joue l'adversaire</label>
+          <label title="Quand tu sors de la partie en jouant un autre coup, Stockfish répond pour le camp du haut (retourne l'échiquier pour changer de camp). Si tu joues le coup de la partie, on avance simplement dans la partie."><input type="checkbox" id="rSf"> Stockfish joue l'adversaire</label>
         </div>
+        <button class="hidden" id="rRetryGo" style="width:100%;margin-bottom:6px" title="On te remet devant chacune de tes erreurs de cette partie : à toi de trouver mieux">🎯 Rejouer mes erreurs</button>
         <button class="primary" id="rAdd" style="width:100%">➕ Ajouter cette position à mes exos</button>
       </div>
       <div class="hidden" id="rMovesCard"><div class="moves mbox" id="rMoves"></div>
@@ -398,12 +401,11 @@
           <select id="sTc"><option value="all">Toutes cadences</option><option value="rapid">Rapide</option><option value="blitz">Blitz</option><option value="bullet">Bullet</option><option value="daily">Daily</option></select>
           <button class="primary small" id="sGo">🔍 Chercher</button>
         </div>
-        <p class="muted" style="margin:4px 0 0">Mats en 1 à 4 coups, coups brillants, sorties de théorie, gaffes en défense, occasions manquées. Tu choisis lesquels garder.</p>
+        <p class="muted" style="margin:4px 0 0">Mats en 1 à 4 coups, coups brillants, sorties de théorie, gaffes qui perdent du matériel ou permettent un mat, occasions manquées. Tu choisis lesquels garder.</p>
       </div>
       <div class="card hidden" id="sDetail">
         <div id="sDesc"></div>
         <div class="btns" style="margin-top:8px">
-          <button class="small" id="sAnswer">👁 Voir la réponse</button>
           <button class="small" id="sOpen">⚡ Ouvrir dans l'analyse</button>
           <button class="primary small" id="sAdd">➕ Ajouter à mes exos</button>
         </div>
@@ -467,6 +469,16 @@ const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const status = t => { $('#status').textContent = t; };
 const progress = x => { $('#prog > div').style.width = (100 * x) + '%'; };
+// requête avec nouvelles tentatives quand le serveur sature (429) ou plante (5xx), ou que la connexion coupe
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function getRetry(url, opt = {}, site = 'chess.com', tries = 3) {
+  for (let k = 1; ; k++) {
+    let r = null;
+    try { r = await fetch(url, opt); } catch { if (k >= tries) throw new Error(`impossible de joindre ${site} (connexion internet ?)`); }
+    if (r && !((r.status === 429 || r.status >= 500) && k < tries)) return r;
+    await sleep(r?.status === 429 ? 4000 * k : 1500 * k);
+  }
+}
 function toast(t) { const el = $('#toast'); el.textContent = t; el.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.remove('on'), 2500); }
 
 // ======================= Moteurs =======================
@@ -483,10 +495,14 @@ class Engine {
     if (def.wasm) url += '#' + encodeURIComponent(def.wasm);
     this.w = new Worker(url); this.lis = new Set(); this.jobs = []; this.busy = false;
     this.w.onmessage = e => { const l = String(e.data); for (const f of [...this.lis]) f(l); };
-    this.w.onerror = e => { this.err = e.message || 'erreur du moteur'; for (const f of [...this.lis]) f('__error__'); };
-    this.ready = this.init();
+    // moteur qui ne charge pas ou plante : on le marque, eng() en recréera un au prochain appel
+    this.w.onerror = e => { console.warn('Stockfish :', e.message);
+      this.fail("Stockfish n'a pas pu se charger ou a planté (connexion internet ? sur téléphone, essaie le moteur « Recommandé »)"); };
+    this.ready = this.init(); this.ready.catch(() => {});   // l'erreur est traitée par ceux qui attendent le moteur
   }
   send(c) { this.w.postMessage(c); }
+  // moteur hors d'usage : tout ce qui l'attend échoue proprement, eng() en recréera un au prochain appel
+  fail(msg) { if (this.failed) return; this.failed = true; this.err = msg; for (const f of [...this.lis]) f('__error__'); for (const j of this.jobs.splice(0)) j.rej(new Error(msg)); }
   wait(pred) {
     return new Promise((res, rej) => {
       const f = l => { if (l === '__error__') { this.lis.delete(f); rej(new Error(this.err)); } else if (pred(l)) { this.lis.delete(f); res(l); } };
@@ -497,6 +513,7 @@ class Engine {
   // mpv = 2 : Stockfish donne aussi son 2e meilleur coup (sert à repérer le « seul bon coup »)
   // skill = niveau de jeu de Stockfish (0 à 20) ; 20 pour toutes les analyses
   analyse(fen, depth, urgent = false, mpv = 1, skill = 20) {
+    if (this.dead || this.failed) return Promise.reject(new Error(this.err || 'moteur arrêté'));
     return new Promise((res, rej) => { const job = { fen, depth, mpv, skill, res, rej }; urgent ? this.jobs.unshift(job) : this.jobs.push(job); this.pump(); });
   }
   async pump() {
@@ -514,8 +531,19 @@ class Engine {
       const k = +((l.match(/ multipv (\d+)/) || [])[1] || 1) - 1;
       res[k] = { cp: m[1] === 'cp' ? +m[2] : null, mate: m[1] === 'mate' ? +m[2] : null, pv: l.split(' pv ')[1].trim().split(/\s+/).slice(0, 12) };
     };
-    this.lis.add(f); this.send('setoption name MultiPV value ' + mpv); this.send('position fen ' + fen); this.send('go depth ' + depth);
-    const b = await this.wait(l => l.startsWith('bestmove')); this.lis.delete(f);
+    // Plafond de temps : dans les positions d'attaque (échecs en série), atteindre la profondeur demandée
+    // peut prendre 30 s ou plus. Comme les sites d'échecs, on s'arrête au bout de ce temps avec le meilleur coup trouvé.
+    const cap = depth <= 12 ? 1500 : depth <= 14 ? 3000 : depth <= 16 ? 5000 : depth <= 18 ? 8000 : 12000;
+    this.send('setoption name MultiPV value ' + mpv); this.send('position fen ' + fen);
+    this.lis.add(f); this.send(`go depth ${depth} movetime ${cap}`);
+    // chien de garde (ne devrait plus servir) : bien au-delà du plafond sans réponse, on demande le coup ; toujours rien : moteur recréé
+    let last = Date.now(), stopped = false; const tick = () => { last = Date.now(); }; this.lis.add(tick);
+    const dog = setInterval(() => {
+      const idle = Date.now() - last;
+      if (!stopped && idle > cap + 8000) { stopped = true; last = Date.now(); this.send('stop'); }
+      else if (stopped && idle > 4000) this.fail("Stockfish ne répond plus, relance l'action");
+    }, 500);
+    let b; try { b = await this.wait(l => l.startsWith('bestmove')); } finally { clearInterval(dog); this.lis.delete(tick); this.lis.delete(f); }
     const r = res[0] || { cp: 0, mate: null, pv: [] };
     const best = b.split(/\s+/)[1]; r.best = best && best !== '(none)' ? best : null;
     if (r.best && r.pv[0] !== r.best) r.pv = [r.best];
@@ -523,16 +551,22 @@ class Engine {
     r.lines = res.filter(x => x?.pv?.length);
     return r;
   }
-  terminate() { this.w.terminate(); }
+  // arrêt (changement de moteur) : tous les calculs en attente échouent proprement au lieu de rester bloqués
+  terminate() {
+    this.dead = true; this.err = 'moteur changé en cours de calcul, relance l\'action'; this.w.terminate();
+    for (const f of [...this.lis]) f('__error__'); for (const j of this.jobs.splice(0)) j.rej(new Error(this.err));
+  }
 }
 let engine = null;
 const engKey = () => $('#eng').value;
 const depthNow = () => +$('#depth').value;
-function eng() { const k = engKey(); if (!engine || engine.key !== k) { engine?.terminate(); engine = new Engine(k); } return engine; }
+function eng() { const k = engKey(); if (!engine || engine.key !== k || engine.failed) { engine?.terminate(); engine = new Engine(k); } return engine; }
 async function engReady() {
   const e = eng();
-  await Promise.race([e.ready, new Promise((_, rej) => setTimeout(() => rej(new Error(
-    "Le moteur ne répond pas. Vérifie ta connexion, ou lance la page avec lancer.cmd.")), engKey() === 'sf19' ? 600000 : 45000))]);
+  try {
+    await Promise.race([e.ready, new Promise((_, rej) => setTimeout(() => rej(new Error(
+      "Le moteur ne répond pas. Vérifie ta connexion, ou lance la page avec lancer.cmd.")), engKey() === 'sf19' ? 600000 : 45000))]);
+  } catch (err) { e.failed = true; e.err = err.message; throw err; }   // le prochain appel recrée un moteur neuf
   return e;
 }
 const evalCache = new Map();
@@ -569,7 +603,24 @@ const VAL = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
 const toCp = e => e.mate != null ? (e.mate === 0 ? -10000 : e.mate > 0 ? 10000 - e.mate * 10 : -10000 - e.mate * 10) : (e.cp ?? 0);
 const winPct = cp => 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * cp)) - 1);
 const moveAcc = drop => Math.max(0, Math.min(100, 103.1668 * Math.exp(-0.04354 * drop) - 3.1669));
-const uciObj = u => ({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] || 'q' });
+// précision d'une partie, formule de Lichess : moyenne pondérée par la volatilité de la position + moyenne harmonique
+// (qui fait peser les gaffes). Une simple moyenne des coups donnait des chiffres bien plus hauts que chess.com.
+function gameAcc(A, c) {
+  const n = A.hist.length; if (!n) return 100;
+  const wp = A.evals.slice(0, n + 1).map((e, k) => { const p = winPct(toCp(e || {})); return A.fens[k].split(' ')[1] === 'w' ? p : 100 - p; });
+  const ws = Math.max(2, Math.min(8, Math.floor(wp.length / 10)));
+  const wins = Array(Math.max(0, ws - 2)).fill(wp.slice(0, ws));
+  for (let k = 0; k + ws <= wp.length; k++) wins.push(wp.slice(k, k + ws));
+  const sd = xs => { const m = xs.reduce((a, b) => a + b, 0) / xs.length; return Math.sqrt(xs.reduce((a, b) => a + (b - m) ** 2, 0) / xs.length); };
+  let sw = 0, swa = 0, inv = 0, cnt = 0;
+  for (let i = 0; i < n; i++) {
+    if (A.hist[i].color !== c) continue;
+    const w = Math.max(0.5, Math.min(12, sd(wins[i] || wins[wins.length - 1] || [50]))), a = moveAcc(A.moves[i].drop);
+    sw += w; swa += w * a; inv += 1 / Math.max(1, a); cnt++;
+  }
+  return cnt ? (swa / sw + cnt / inv) / 2 : 100;
+}
+const uciObj = u =>({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] || 'q' });
 const uciOf = m => m.from + m.to + (m.promotion || '');
 const cname = c => c === 'w' ? 'white' : 'black';
 const other = c => c === 'w' ? 'b' : 'w';
@@ -686,8 +737,9 @@ function profile(name) {
   const k = String(name || '').toLowerCase(); if (!k || k === 'blancs' || k === 'noirs' || k === 'toi' || k.startsWith('stockfish')) return null;
   const c = AV[k]; if (c && Date.now() - c.t < 7 * 864e5) return c;
   if (!avPending.has(k)) avPending.set(k, fetch(`https://api.chess.com/pub/player/${encodeURIComponent(k)}`)
-    .then(r => r.ok ? r.json() : {}).catch(() => null).then(j => {
-      if (!j) return;                                   // pas de réseau : on réessaiera plus tard
+    // 404 = joueur sans profil (on mémorise « pas de photo ») ; 429/500 ou pas de réseau : on réessaiera plus tard
+    .then(r => r.ok ? r.json() : r.status === 404 ? {} : null).catch(() => null).then(j => {
+      if (!j) return;
       AV[k] = { av: j.avatar || '', title: j.title || '', t: Date.now() };
       try { localStorage.setItem('coach3:av', JSON.stringify(AV)); } catch {}
       document.querySelectorAll(`.pbar[data-u="${CSS.escape(k)}"]`).forEach(paintProfile);
@@ -757,6 +809,7 @@ function loadBook() {
 // ======================= Parties =======================
 const RES_DRAW = ['agreed', 'repetition', 'stalemate', 'insufficient', '50move', 'timevsinsufficient'];
 let GAMES = [];
+let userGen = 0;   // augmente à chaque changement de pseudo : les chargements lancés avant sont alors ignorés
 function hashStr(s) { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0; return (h >>> 0).toString(36); }
 function openingFromUrl(u) {
   const seg = decodeURIComponent((u || '').split('/').pop() || ''); const w = [];
@@ -783,16 +836,18 @@ function resultFor(G, c) { const r = (c === 'w' ? G.white : G.black).res; return
 async function fetchGames(n, tc = 'all') {
   const user = me(); if (!user) { $('#user').focus(); throw new Error("Entre d'abord ton pseudo chess.com tout en haut de la page."); }
   localStorage.setItem('coach:user', $('#user').value.trim());
-  const r = await fetch(`https://api.chess.com/pub/player/${encodeURIComponent(user)}/games/archives`);
+  const r = await getRetry(`https://api.chess.com/pub/player/${encodeURIComponent(user)}/games/archives`);
   if (r.status === 404) throw new Error('Joueur introuvable sur chess.com.');
-  if (!r.ok) throw new Error('Erreur API chess.com (' + r.status + ').');
-  const { archives } = await r.json(); const out = [];
+  if (!r.ok) throw new Error(`chess.com ne répond pas correctement (erreur ${r.status}), réessaie dans quelques minutes.`);
+  const { archives = [] } = await r.json(); const out = []; let missed = 0;
   n = Math.min(n, 9999);
   for (let i = archives.length - 1; i >= 0 && out.length < n; i--) {
     if (n > 200) status(`Récupération de tes parties… ${out.length} trouvées (${archives[i].split('/').slice(-2).join('/')})`);
-    const m = await (await fetch(archives[i])).json();
+    // un mois qui ne se charge pas (après 3 essais) est sauté au lieu de tout faire échouer
+    let m = {}; try { const rm = await getRetry(archives[i]); if (rm.ok) m = await rm.json(); else missed++; } catch (e) { missed++; console.warn(e); }
     out.push(...(m.games || []).filter(g => g.rules === 'chess' && g.pgn && (tc === 'all' || g.time_class === tc)).sort((a, b) => b.end_time - a.end_time));
   }
+  if (missed) toast(`⚠️ ${missed} mois de parties n'ont pas pu être chargés (chess.com), réessaie plus tard`);
   return out.slice(0, n).map(normChesscom);
 }
 
@@ -865,7 +920,19 @@ function classifyMoves(hist, fens, evals) {
   return { moves: out, opening };
 }
 
-async function analyseGame(G, onProg = () => {}) {
+// une même partie demandée deux fois en même temps (double clic, Chercher + Analyse) n'est calculée qu'une fois
+// want() : « est-ce que quelqu'un attend encore ce résultat ? ». Si plus personne (on a cliqué une autre partie),
+// l'analyse se met en pause pour laisser Stockfish à la nouvelle, et reprendra là où elle en était.
+const inflight = new Map(), PARTIAL = new Map();
+function analyseGame(G, onProg = () => {}, want = () => true) {
+  const k = G.key || G.pgn;
+  let job = inflight.get(k);
+  if (!job) { const lis = new Set(), wants = new Set();
+    job = { lis, wants, p: analyseGame0(G, x => lis.forEach(f => f(x)), () => [...wants].some(w => w())).finally(() => inflight.delete(k)) }; inflight.set(k, job); }
+  job.lis.add(onProg); job.wants.add(want);
+  return job.p;
+}
+async function analyseGame0(G, onProg = () => {}, wanted = () => true) {
   const c = new Chess();
   try { c.loadPgn(G.pgn); } catch { throw new Error('PGN illisible.'); }
   const hist = c.history({ verbose: true }); if (!hist.length) throw new Error('Aucun coup dans cette partie.');
@@ -876,8 +943,10 @@ async function analyseGame(G, onProg = () => {}) {
   let evals = null;
   try { const x = JSON.parse(localStorage.getItem(ck)); if (x && x.length === fens.length) evals = x; } catch {}
   if (!evals) {
-    const e = await engReady(); e.send('ucinewgame'); evals = [];
-    for (let i = 0; i < fens.length; i++) {
+    const e = await engReady(); evals = PARTIAL.get(ck) || []; PARTIAL.delete(ck);
+    if (!evals.length) e.send('ucinewgame');
+    for (let i = evals.length; i < fens.length; i++) {
+      if (!wanted()) { PARTIAL.set(ck, evals); throw Object.assign(new Error('analyse mise en pause'), { paused: true }); }
       const t = new Chess(fens[i]);
       if (t.isCheckmate()) evals.push({ cp: null, mate: 0, best: null, pv: [] });
       else if (t.isStalemate() || t.isInsufficientMaterial()) evals.push({ cp: 0, mate: null, best: null, pv: [] });
@@ -1007,30 +1076,39 @@ function fillGameSelect() {
     : '<option value="">— clique « Charger mes dernières parties » dans l\'onglet Analyse —</option>';
 }
 $('#rLoadGames').onclick = async () => {
-  try { status('Récupération de tes parties sur chess.com…'); GAMES = await fetchGames(+$('#rN').value); renderGameList(); fillGameSelect(); status(`${GAMES.length} parties chargées. Clique sur une partie pour l'analyser.`); }
-  catch (e) { status('⚠️ ' + e.message); }
+  const gen = userGen;
+  try {
+    status('Récupération de tes parties sur chess.com…'); const games = await fetchGames(+$('#rN').value);
+    if (gen !== userGen) return;   // pseudo changé pendant le chargement
+    GAMES = games; renderGameList(); fillGameSelect(); status(`${GAMES.length} parties chargées. Clique sur une partie pour l'analyser.`);
+  } catch (e) { if (gen === userGen) status('⚠️ ' + e.message); }
 };
 $('#rPgnGo').onclick = () => { const p = $('#rPgn').value.trim(); if (p) loadReview(normPgn(p)); };
 
+// chaque nouvelle demande (autre partie, partie libre) rend les analyses précédentes obsolètes : la dernière gagne
+let reviewTok = 0;
 async function loadReview(G, startPly = 0) {
   showTab('review');
+  const tok = ++reviewTok;
   try {
     status('Analyse Stockfish de la partie…'); progress(0);
-    const A = await analyseGame(G, progress);
+    const A = await analyseGame(G, x => { if (tok !== reviewTok) return; progress(x); if (x < 1) status(`Analyse Stockfish de la partie… ${Math.round(100 * x)} % (la 1re fois seulement, ensuite c'est instantané)`); },
+                                () => tok === reviewTok);
+    if (tok !== reviewTok) return;   // l'utilisateur a choisi autre chose entre-temps
     const c = userColor(G) || 'w';
     R = { ...A, ply: Math.min(startPly, A.hist.length), orient: c, var: null };
     status(`Partie analysée${A.opening ? ' — ' + A.opening : ''}.`);
     $('#rPick').open = false;
     ['#rInfo', '#rCommentCard', '#rMovesCard'].forEach(s => $(s).classList.remove('hidden'));
     renderGameList(); renderReviewStatic(); renderReview();
-  } catch (e) { console.error(e); status('⚠️ ' + e.message); }
+  } catch (e) { if (e.paused) return; console.error(e); if (tok === reviewTok) status('⚠️ ' + e.message); }
 }
 
 function moveLabel(i) { const h = R.hist[i], n = moveNoOf(h.before); return h.color === 'w' ? `${n}.` : `${n}…`; }
 
 function renderReviewStatic() {
   const { G, hist, moves, fens, evals } = R;
-  const acc = c => { const ms = moves.filter((m, i) => hist[i].color === c && m.cls !== 'book'); return ms.length ? ms.reduce((a, m) => a + moveAcc(m.drop), 0) / ms.length : 100; };
+  const acc = c => gameAcc(R, c);
   $('#rPlayers').innerHTML = ['w', 'b'].map(c => { const P = c === 'w' ? G.white : G.black;
     return `<div><div class="pn2"><b>${esc(P.name)}</b> <span class="muted">${esc(P.rating)}</span></div><div class="accb ${c}">${acc(c).toFixed(1)}</div></div>`; }).join('')
     + `<div class="muted" style="grid-column:span 2;margin-top:-4px">Précision</div>`;
@@ -1052,6 +1130,13 @@ const rFen = () => R.var ? R.var.pos[R.var.i].fen : R.fens[R.ply];
 
 function renderReview() {
   if (!R) return;
+  // mode « Rejouer mes erreurs » : il a son propre affichage
+  const inRetry = !!R.retry;
+  $('#rCommentCard .row').classList.toggle('hidden', inRetry); $('#rAdd').classList.toggle('hidden', inRetry);
+  if (R.nErr == null) R.nErr = retryList().length;
+  $('#rRetryGo').classList.toggle('hidden', inRetry || !!R.sandbox || !R.nErr);
+  $('#rRetryGo').textContent = `🎯 Rejouer mes erreurs (${R.nErr})`;
+  if (inRetry) return renderRetry();
   const fen = rFen(), ch = new Chess(fen);
   let lastMove;
   if (R.var) lastMove = R.var.pos[R.var.i].lastMove;
@@ -1120,6 +1205,7 @@ function scrollInto(el, box) {
 
 function onReviewMove(from, to) {
   if (!R) return;
+  if (R.retry) return onRetryMove(from, to);
   const fen = rFen(), ch = new Chess(fen), mv = tryMove(ch, from + to + 'q');
   if (!mv) { renderReview(); return; }
   moveSound(mv, true);
@@ -1140,7 +1226,7 @@ $('#sbVs').value = localStorage.getItem('coach:sbVs') ?? 'b';
 $('#sbLvl').onchange = () => { localStorage.setItem('coach:sbLvl', $('#sbLvl').value); if (R?.sandbox) { R.sandbox.lvl = +$('#sbLvl').value; renderReview(); } };
 $('#sbVs').onchange = () => localStorage.setItem('coach:sbVs', $('#sbVs').value);
 function startSandbox(fen = START, vs = $('#sbVs').value || null) {
-  showTab('review');
+  showTab('review'); reviewTok++;   // annule une analyse de partie en cours
   const lvl = +$('#sbLvl').value, sf = `Stockfish · ${SB_LVL[lvl].n}`;
   const name = c => vs ? (c === vs ? sf : ($('#user').value.trim() || 'Toi')) : (c === 'w' ? 'Blancs' : 'Noirs');
   R = { sandbox: { vs, lvl }, G: { key: 'sandbox', url: '', date: new Date(), tc: '', eco: '', white: { name: name('w') }, black: { name: name('b') } },
@@ -1172,7 +1258,7 @@ $('#rSf').onchange = () => { localStorage.setItem('coach:rSf', $('#rSf').checked
 // start = la case vient d'être cochée ou l'échiquier retourné : si c'est au tour de Stockfish, il joue tout de suite,
 // même sur un coup de la partie (ça ouvre une variante)
 function rMaybeReply(start = false) {
-  if (!R || R.sandbox || !$('#rSf').checked || R.sbBusy) return;
+  if (!R || R.sandbox || R.retry || !$('#rSf').checked || R.sbBusy) return;
   if (R.var ? R.var.i !== R.var.pos.length - 1 : !start) return;
   const fen = rFen(), ch = new Chess(fen); if (ch.turn() === R.orient || ch.isGameOver()) return;
   if (!R.var) R.var = { pos: [{ fen }], i: 0 };
@@ -1187,8 +1273,107 @@ function rMaybeReply(start = false) {
   });
 }
 
+// ======================= Rejouer mes erreurs =======================
+// On remet le joueur devant chacune de ses gaffes / erreurs / occasions manquées de la partie analysée.
+// Un coup est accepté s'il est le meilleur, ou s'il ne perd pas plus de 5 % de chances de gain par rapport au meilleur.
+const RETRY_CLS = ['blunder', 'mistake', 'miss'];
+function retryList() {
+  if (!R || R.sandbox || !R.moves) return [];
+  const c = userColor(R.G) || R.orient;
+  return R.moves.map((m, i) => i).filter(i => R.hist[i].color === c && RETRY_CLS.includes(R.moves[i].cls) && R.evals[i]?.best);
+}
+function startRetry() {
+  const list = retryList(); if (!list.length) return;
+  R.var = null; R.retry = { list, k: 0, first: 0, found: 0, color: R.hist[list[0]].color };
+  R.orient = R.retry.color; retryLoad();
+  if (matchMedia('(max-width:860px)').matches) window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+function retryLoad() {
+  const X = R.retry, i = X.list[X.k], h = i > 0 ? R.hist[i - 1] : null;
+  Object.assign(X, { i, fen: R.fens[i], last: h ? [h.from, h.to] : undefined, state: 'ask', tries: 0, hint: false, busy: false, shapes: [], msg: '' });
+  R.ply = i; renderReview();
+}
+function retryNext() { const X = R.retry; if (X.k + 1 < X.list.length) { X.k++; retryLoad(); } else { X.state = 'end'; renderReview(); } }
+function retryQuit() { R.retry = null; renderReview(); }
+function retryShowSolution() {
+  const X = R.retry, e0 = R.evals[X.i], mv = tryMove(new Chess(R.fens[X.i]), e0.best); if (!mv) return;
+  Object.assign(X, { state: 'done', fen: mv.after, last: [mv.from, mv.to], shapes: [arrow(e0.best, 'green')], solved: false,
+    msg: `La solution était <b>${fig(mv.san)}</b> <span class="muted">(suite : ${sanSeq(R.fens[X.i], e0.pv, 4)})</span>.` });
+  moveSound(mv, true); renderReview();
+}
+async function onRetryMove(from, to) {
+  const X = R.retry; if (X.state !== 'ask' || X.busy) return renderReview();
+  const i = X.i, fen0 = R.fens[i], ch = new Chess(fen0), mv = tryMove(ch, from + to + 'q');
+  if (!mv) return renderReview();
+  moveSound(mv, true);
+  const e0 = R.evals[i], u = uciOf(mv), bestSan = sanOf(fen0, e0.best);
+  Object.assign(X, { fen: mv.after, last: [mv.from, mv.to], shapes: [], busy: true, msg: 'Vérification…' }); renderReview();
+  let ok = u === e0.best, drop = 0;
+  if (!ok && u === uciOf(R.hist[i])) drop = R.moves[i].drop;   // le même coup que dans la partie
+  else if (!ok) {
+    const ea = await evalFen(mv.after).catch(() => null);
+    if (R?.retry !== X || X.i !== i) return;                        // a quitté ou changé d'erreur entre-temps
+    drop = ea ? winPct(toCp(e0)) - (100 - winPct(toCp(ea))) : 99;
+    ok = drop < 5;
+  }
+  X.busy = false;
+  if (ok) {
+    if (X.tries === 0 && !X.hint) X.first++;
+    X.found++; X.state = 'done'; X.solved = true; X.shapes = u === e0.best ? [] : [arrow(e0.best, 'green')]; play('correct');
+    X.msg = `✓ <b>Bien vu : ${fig(mv.san)}</b>` + (u === e0.best ? ' — c\'est le meilleur coup.' : ` — très bon aussi (Stockfish préférait ${fig(bestSan)}, en vert).`);
+    renderReview();
+  } else {
+    X.tries++; play('incorrect');
+    X.msg = u === uciOf(R.hist[i]) ? `✗ ${fig(mv.san)}, c'est le coup joué dans la partie. Cherche autre chose.`
+      : `✗ ${fig(mv.san)} ne suffit pas (−${Math.max(0, drop).toFixed(0)} % de chances de gain). Réessaie.`;
+    renderReview();
+    setTimeout(() => { if (R?.retry === X && X.i === i && X.state === 'ask') { X.fen = fen0; X.last = i > 0 ? [R.hist[i - 1].from, R.hist[i - 1].to] : undefined; renderReview(); } }, 700);
+  }
+}
+function renderRetry() {
+  const X = R.retry, ch = new Chess(X.fen), moving = X.state === 'ask' && !X.busy;
+  rcg.set({ fen: X.fen, orientation: cname(R.orient), turnColor: cname(ch.turn()), lastMove: X.last, check: ch.inCheck(),
+            movable: { color: moving ? cname(X.color) : undefined, dests: moving ? dests(ch) : new Map() }, drawable: { autoShapes: X.shapes } });
+  drawPbars('r', R.orient, playersOf(R.G), clockAt(R.C, R.colors, X.i), ch.turn(), X.fen);
+  setBar('rBar', R.fens[X.i], R.evals[X.i], R.orient, X.state === 'ask');   // évaluation cachée tant qu'on cherche
+  $('#rBadge').classList.add('hidden'); $('#rBack').classList.add('hidden');
+  const n = X.list.length, h = R.hist[X.i], m = R.moves[X.i], btn = (act, txt, cls = '') => `<button class="small ${cls}" data-act="${act}">${txt}</button>`;
+  let s;
+  if (X.state === 'end') {
+    s = `<b>🎯 Terminé !</b><br>${X.first} / ${n} trouvée${X.first > 1 ? 's' : ''} du premier coup, ${X.found} / ${n} en tout.`
+      + `<br><span class="muted">${X.first === n ? 'Parfait, aucune erreur ne t\'a résisté.' : 'Les positions ratées peuvent être ajoutées à tes exos pour les revoir.'}</span>`
+      + `<div class="btns" style="margin-top:8px">${btn('again', '↺ Recommencer')}${btn('quit', '↩ Revenir à l\'analyse', 'primary')}</div>`;
+  } else {
+    s = `<b>🎯 Erreur ${X.k + 1} / ${n}</b> <span class="muted">— coup ${moveLabel(X.i)}</span>`
+      + `<br>Dans la partie, tu as joué ${icon(m.cls)} <b>${fig(h.san)}</b> <span class="muted">(${CLS[m.cls].label.toLowerCase()}, −${m.drop.toFixed(0)} %)</span>.`
+      + (X.state === 'ask' ? `<br>Trouve mieux pour les ${X.color === 'w' ? 'Blancs' : 'Noirs'}.` : '')
+      + (X.msg ? `<div style="margin-top:6px">${X.msg}</div>` : '');
+    if (X.state === 'done') {
+      let why = []; try { why = explainMove(R, X.i).filter(x => !/^L'évaluation/.test(x)); } catch {}
+      if (why.length) s += `<div class="muted" style="margin-top:6px">Pourquoi ${fig(h.san)} était une erreur :</div><ul class="why">${why.map(x => `<li>${x}</li>`).join('')}</ul>`;
+      s += `<div class="btns" style="margin-top:8px">${btn('add', '➕ Ajouter à mes exos')}${btn('next', X.k + 1 < n ? 'Suivante ▶' : 'Voir le bilan ▶', 'primary')}</div>`;
+    } else s += `<div class="btns" style="margin-top:8px">${btn('hint', '💡 Indice')}${btn('sol', '👁 Solution')}${btn('skip', 'Passer ▶')}</div>`;
+    s += `<div style="margin-top:6px">${btn('quit', '✕ Arrêter')}</div>`;
+  }
+  $('#rComment').innerHTML = s;
+  $('#rMoves').querySelectorAll('.m.on').forEach(e => e.classList.remove('on'));
+  const cur = $(`#rMoves .m[data-p="${X.i}"]`); cur?.classList.add('on'); scrollInto(cur, $('#rMoves'));
+}
+$('#rComment').addEventListener('click', e => {
+  const act = e.target.closest('[data-act]')?.dataset.act, X = R?.retry; if (!act || !X) return;
+  if (act === 'quit') retryQuit();
+  else if (act === 'again') startRetry();
+  else if (act === 'next') retryNext();
+  else if (act === 'skip') retryNext();
+  else if (act === 'sol') retryShowSolution();
+  else if (act === 'hint') { X.hint = true; const b = R.evals[X.i].best; X.shapes = [{ orig: b.slice(0, 2), brush: 'yellow' }]; X.msg = '💡 La pièce à jouer est entourée en jaune.'; renderReview(); }
+  else if (act === 'add') { const keep = R.retry; R.retry = null; R.ply = keep.i; $('#rAdd').onclick(); R.retry = keep; }
+});
+$('#rRetryGo').onclick = startRetry;
+
 function rNav(d) {
   if (!R) return;
+  if (R.retry) { if (d === 1 && R.retry.state === 'done') retryNext(); return; }   // pendant l'exercice, ▶ = erreur suivante
   if (R.sandbox) {   // partie libre : on se déplace dans ses propres coups
     if (R.sbBusy) return;
     const n = R.var.pos.length - 1, old = R.var.i;
@@ -1229,17 +1414,23 @@ let ADD = null;
 let BANK = []; try { BANK = JSON.parse(localStorage.getItem('coach3:bank') || '[]'); } catch {}
 // exos supprimés (id → date) : sert à propager les suppressions lors de la synchro entre appareils
 let DEL = {}; try { DEL = JSON.parse(localStorage.getItem('coach3:del') || '{}'); } catch {}
+// renvoie false si le navigateur est plein même après avoir vidé le cache des analyses
 function saveBank(changed = true) {
-  const s = JSON.stringify(BANK);
-  try { localStorage.setItem('coach3:bank', s); localStorage.setItem('coach3:del', JSON.stringify(DEL)); }
-  catch { for (const k of Object.keys(localStorage)) if (k.startsWith(EVP)) localStorage.removeItem(k); localStorage.setItem('coach3:bank', s); localStorage.setItem('coach3:del', JSON.stringify(DEL)); }
+  const s = JSON.stringify(BANK), write = () => { localStorage.setItem('coach3:bank', s); localStorage.setItem('coach3:del', JSON.stringify(DEL)); };
+  let ok = true;
+  try { write(); }
+  catch {
+    for (const k of Object.keys(localStorage)) if (k.startsWith(EVP)) localStorage.removeItem(k);
+    try { write(); } catch { ok = false; toast("⚠️ Navigateur plein : la banque n'a pas pu être enregistrée"); }
+  }
   $('#bankCount').textContent = BANK.length ? `(${BANK.length})` : '';
-  if (changed) syncSoon();
+  if (changed && ok) syncSoon();
+  return ok;
 }
 const inBank = fen => BANK.some(p => epd(p.fen) === epd(fen));
 
 function openAdd(o) {
-  ADD = o; const ch = new Chess(o.fen), c = ch.turn();
+  ADD = o; $('#dSave').disabled = false; const ch = new Chess(o.fen), c = ch.turn();
   $('#dTurn').textContent = `Trait aux ${c === 'w' ? 'Blancs' : 'Noirs'} : c'est ce camp qui devra trouver le bon coup.`;
   $('#dTitle').value = o.title || ''; $('#dTheme').value = o.theme || 'Auto'; $('#dNote').value = o.note || '';
   const dup = BANK.find(p => epd(p.fen) === epd(o.fen));
@@ -1249,24 +1440,29 @@ function openAdd(o) {
 }
 $('#dCancel').onclick = () => $('#addDlg').close();
 $('#dSave').onclick = async () => {
-  const o = ADD; $('#dSave').disabled = true; $('#dMsg').textContent = 'Stockfish calcule la solution…';
+  // titre, thème et note lus tout de suite : si on annule et ouvre une autre position pendant le calcul, rien ne se mélange
+  const o = ADD, form = { theme: $('#dTheme').value, title: $('#dTitle').value.trim(), note: $('#dNote').value.trim() };
+  $('#dSave').disabled = true; $('#dMsg').textContent = 'Stockfish calcule la solution…';
   try {
     const ch = new Chess(o.fen); if (ch.isGameOver()) throw new Error('La partie est terminée dans cette position.');
     await engReady();
     const e = await eng().analyse(o.fen, Math.max(depthNow(), 18), true);
+    if (ADD !== o || !$('#addDlg').open) return;   // « Annuler » pendant le calcul : on n'ajoute rien
     if (!e.best) throw new Error('Aucun coup à trouver.');
     const mateN = e.mate > 0 ? e.mate : null;
-    let theme = $('#dTheme').value; if (theme === 'Auto') theme = mateN ? 'Mat' : 'Tactique';
+    let theme = form.theme; if (theme === 'Auto') theme = mateN ? 'Mat' : 'Tactique';
     const p = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), fen: o.fen, color: ch.turn(),
       line: e.pv.length ? e.pv : [e.best], mateN, before: winPct(toCp(e)), theme,
-      title: $('#dTitle').value.trim() || (mateN ? `Mat en ${mateN}` : theme), note: $('#dNote').value.trim(),
+      title: form.title || (mateN ? `Mat en ${mateN}` : theme), note: form.note,
       played: o.played || null, playedSan: o.playedSan || null, prevFen: o.prevFen || null, lastMove: o.lastMove || null, prevSan: o.prevSan || null,
       source: o.source || null, players: o.ctx?.players || null, clocks: o.ctx?.clocks || null, game: o.ctx?.game || null,
       created: Date.now(), upd: Date.now(), tries: 0, ok: 0, last: null };
-    BANK.push(p); saveBank(); $('#addDlg').close(); toast('✓ Ajouté à tes exos : ' + p.title); play('notify');
+    BANK.push(p);
+    if (!saveBank()) { BANK.pop(); throw new Error("Plus de place dans le navigateur pour enregistrer l'exo (supprime-en quelques-uns ou exporte ta banque)."); }
+    $('#addDlg').close(); toast('✓ Ajouté à tes exos : ' + p.title); play('notify');
     renderBank(); renderScanList();
-  } catch (err) { $('#dMsg').textContent = '⚠️ ' + err.message; }
-  finally { $('#dSave').disabled = false; }
+  } catch (err) { if (ADD === o) $('#dMsg').textContent = '⚠️ ' + err.message; }
+  finally { if (ADD === o) $('#dSave').disabled = false; }
 };
 
 // ======================= 2. BANQUE & ENTRAÎNEMENT =======================
@@ -1298,18 +1494,25 @@ function renderBank() {
   $('#bList').querySelectorAll('.prow').forEach(d => d.onclick = e => { if (e.target.classList.contains('del')) return; tGo(+d.dataset.i); });
   $('#bList').querySelectorAll('.del').forEach(b => b.onclick = () => {
     const p = BANK.find(x => x.id === b.dataset.id); if (!p || !confirm(`Supprimer l'exo « ${p.title} » ?`)) return;
-    BANK = BANK.filter(x => x.id !== p.id); DEL[p.id] = Date.now(); saveBank(); if (T?.p.id === p.id) T = null; renderBank(); renderScanList();
+    const cur = T?.p.id === p.id;
+    BANK = BANK.filter(x => x.id !== p.id); DEL[p.id] = Date.now(); saveBank(); renderScanList();
+    if (cur) { T = null; renderBank(); tGo(Math.min(Math.max(bIdx, 0), bOrder.length - 1)); }   // passe à l'exo suivant au lieu de laisser l'ancien jouable
+    else renderBank();
   });
   $('#bankCount').textContent = BANK.length ? `(${BANK.length})` : '';
 }
 $('#bFilter').onchange = () => { renderBank(); tGo(0); };
 $('#bTodo').onchange = () => { renderBank(); tGo(0); };
 function tGo(i) {
-  if (!bOrder.length) { T = null; $('#tFb').innerHTML = BANK.length ? 'Aucun exo avec ce filtre.' : ''; return; }
+  if (!bOrder.length) { T = null; tcg.set({ movable: { color: undefined, dests: new Map() }, drawable: { autoShapes: [] } }); $('#tFb').innerHTML = BANK.length ? 'Aucun exo avec ce filtre.' : ''; return; }
   bIdx = ((i % bOrder.length) + bOrder.length) % bOrder.length; tStart(bOrder[bIdx]); renderBank();
   if (matchMedia('(max-width:860px)').matches) window.scrollTo({ top: 0, behavior: 'smooth' });
 }
-$('#tNext').onclick = () => tGo(bIdx + 1);
+$('#tNext').onclick = () => {
+  // l'exo en cours peut avoir quitté la liste (filtre « pas encore réussis » après l'avoir réussi) : on prend celui qui venait après lui
+  if (T && bIdx < 0) { const at = BANK.findIndex(p => p.id === T.p.id), nx = bOrder.findIndex(p => BANK.indexOf(p) > at); return tGo(nx < 0 ? 0 : nx); }
+  tGo(bIdx + 1);
+};
 // tirage au hasard : chaque exo du filtre sort une fois avant qu'un tirage recommence (jamais 2 fois de suite le même)
 const bDrawn = new Set();
 $('#tPrev').onclick = () => {
@@ -1436,7 +1639,9 @@ function tCount(clean) {
 
 async function onTrainMove(from, to) {
   if (!T || T.busy) return;
-  const tok = T.tok, p = T.p, fenBefore = tFen(), ch = new Chess(fenBefore), mv = tryMove(ch, from + to + 'q');
+  // promotion : dame par défaut, sauf si la solution attendue est une sous-promotion sur ce même coup
+  const exp = T.mode === 'puzzle' ? T.line?.[0] : null, promo = exp && exp.slice(0, 4) === from + to && exp[4] ? exp[4] : 'q';
+  const tok = T.tok, p = T.p, fenBefore = tFen(), ch = new Chess(fenBefore), mv = tryMove(ch, from + to + promo);
   if (!mv) { tRender(); return; }
   moveSound(mv, true); tPush(mv);
   if (T.mode === 'free') {
@@ -1451,7 +1656,7 @@ async function onTrainMove(from, to) {
   if (isMateP(p) || !ok) {
     T.busy = true; tFb('Vérification…');
     try { await engReady(); ev = await eng().analyse(ch.fen(), Math.max(depthNow(), 14), true, isMateP(p) && $('#mixDef').checked ? 5 : 1); }
-    catch (e) { tFb('Erreur moteur : ' + esc(e.message)); T.busy = false; return; }
+    catch (e) { if (T?.tok === tok) { tFb('Erreur moteur : ' + esc(e.message)); T.busy = false; } return; }
     if (T?.tok !== tok) return; T.busy = false;
   }
   if (isMateP(p)) {
@@ -1604,8 +1809,13 @@ $('#bImport').onclick = () => $('#bFile').click();
 $('#bFile').onchange = async () => {
   const f = $('#bFile').files[0]; if (!f) return;
   try {
-    const arr = JSON.parse(await f.text()); if (!Array.isArray(arr)) throw new Error();
-    let n = 0; for (const p of arr) if (p?.fen && p?.line && !BANK.some(x => x.id === p.id || epd(x.fen) === epd(p.fen))) { BANK.push(p); n++; }
+    const j = JSON.parse(await f.text()), arr = Array.isArray(j) ? j : j?.bank;   // export, ou copie du Gist
+    if (!Array.isArray(arr)) throw new Error();
+    // un exo importé compte comme « modifié maintenant » : sinon la synchro le re-supprimerait s'il avait été effacé avant
+    let n = 0; for (const p of arr) if (p?.fen && p?.line && !BANK.some(x => x.id === p.id || epd(x.fen) === epd(p.fen))) {
+      if (!p.id) p.id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+      p.upd = Date.now(); delete DEL[p.id]; BANK.push(p); n++;
+    }
     saveBank(); renderBank(); toast(`${n} exo(s) importé(s).`);
   } catch { toast("⚠️ Fichier illisible."); }
   $('#bFile').value = '';
@@ -1641,7 +1851,7 @@ $('#cGo').onclick = () => {
 // ======================= 3. RECHERCHE D'EXOS =======================
 const scg = newBoard($('#sBoard'), { viewOnly: true });
 drawPbars('s', 'w', null, null, 'w', START);
-const CAT = { mate: 'Mat rapide', brilliant: 'Coup brillant', defense: 'Gaffe en défense', miss: 'Occasion manquée', theory: 'Sortie de théorie' };
+const CAT = { mate: 'Mat rapide', brilliant: 'Coup brillant', defense: 'Gaffe', miss: 'Occasion manquée', theory: 'Sortie de théorie' };
 const CAT_THEME = { mate: 'Mat', brilliant: 'Coup brillant', defense: 'Défense', miss: 'Occasion manquée', theory: 'Ouverture / théorie' };
 let CANDS = [], sFilter = 'all', sSel = null;
 
@@ -1652,7 +1862,7 @@ function findCandidates(A) {
   for (let i = 0; i < hist.length; i++) {
     const h = hist[i], m = moves[i], e0 = evals[i], e1 = evals[i + 1], mine = h.color === uc;
     const bestSan = sanOf(fens[i], e0.best), base = { fen: fens[i], i, G, A, played: uciOf(h), playedSan: h.san, best: e0.best, bestSan, mine };
-    let cat = null, desc = '';
+    let cat = null, desc = '', view = null;
     if (mine && e0.mate > 0 && e0.mate <= 4 && !(e0.mate === 1 && m.cls === 'best') && !(i >= 2 && evals[i - 2].mate > 0 && evals[i - 2].mate <= 4)) {
       // suit la partie : à quel coup le mat forcé a-t-il été perdu ?
       let lost = null;
@@ -1660,19 +1870,20 @@ function findCandidates(A) {
       cat = 'mate';
       if (lost == null) desc = `<b>Mat en ${e0.mate}</b> — tu l'as trouvé. Premier coup : ${fig(h.san)}.`;
       else if (lost === i) desc = `<b>Mat en ${e0.mate}</b> — <span class="loss">manqué</span>. Tu as joué ${fig(h.san)}, il fallait ${fig(bestSan)}.`;
-      else desc = `<b>Mat en ${e0.mate}</b> — bien commencé avec ${fig(h.san)}, mais <span class="loss">raté au coup ${moveNoOf(fens[lost])}</span> : ${fig(hist[lost].san)} au lieu de ${fig(sanOf(fens[lost], evals[lost].best))}.`;
+      else { view = lost; desc = `<b>Mat en ${e0.mate}</b> — bien commencé avec ${fig(h.san)}, mais <span class="loss">raté au coup ${moveNoOf(fens[lost])}</span> : ${fig(hist[lost].san)} au lieu de ${fig(sanOf(fens[lost], evals[lost].best))}.`; }
     } else if (m.cls === 'brilliant') {
       cat = 'brilliant'; desc = `<b>Coup brillant</b> de ${esc(mine ? 'toi' : opp.name)} : ${fig(h.san)}!! Sauras-tu le retrouver ?`;
     } else if (mine && m.drop >= 15 && ((e1.mate != null && e1.mate > 0) || lineGain(fens[i + 1], e1.pv || [], other(h.color)) >= 2)) {
-      cat = 'defense'; desc = `<b>Gaffe en défense</b> : ${fig(h.san)} permettait ${fig(sanOf(fens[i + 1], e1.best))} (−${m.drop.toFixed(0)}%). Il fallait ${fig(bestSan)}.`;
+      // on montre toute la punition (pas seulement le 1er coup, qui peut être une simple reprise)
+      cat = 'defense'; desc = `<b>Gaffe</b> : ${fig(h.san)} permettait ${e1.mate > 0 ? `un mat en ${e1.mate} : ` : ''}${sanSeq(fens[i + 1], e1.pv || [e1.best], e1.mate > 0 ? Math.min(2 * e1.mate - 1, 5) : 4)}${e1.mate > 3 ? '…' : ''} (−${m.drop.toFixed(0)}%). Il fallait ${fig(bestSan)}.`;
     } else if (mine && m.cls === 'miss') {
       cat = 'miss'; desc = `<b>Occasion manquée</b> : ton adversaire venait de se tromper avec ${fig(hist[i - 1].san)}. Tu as joué ${fig(h.san)} au lieu de ${fig(bestSan)} (−${m.drop.toFixed(0)}%).`;
-    } else if (mine && i === lastBook && lastBook > 0 && m.drop >= 3) {
+    } else if (mine && i === lastBook && lastBook > 0 && m.drop >= 5) {
       cat = 'theory'; desc = `<b>Sortie de théorie</b>${A.opening ? ' (' + esc(A.opening) + ')' : ''} : tu as joué ${fig(h.san)} (−${m.drop.toFixed(0)}%). Stockfish conseille ${fig(bestSan)}.`;
     }
     if (!cat) continue;
     if (A.spent) desc += ` <span class="muted">⏱ ${fmtSpent(A.spent[i])} de réflexion, il restait ${fmtClock(clockAt(A.C, A.colors, i)[h.color])}.</span>`;
-    out.push({ ...base, cat, desc, color: h.color, mateN: cat === 'mate' ? e0.mate : null,
+    out.push({ ...base, cat, desc, view, reply: cat === 'defense' ? e1.best : null, color: h.color, mateN: cat === 'mate' ? e0.mate : null,
                title: `${CAT[cat]} — ${G.white.name} – ${G.black.name}, coup ${moveNoOf(fens[i])}` });
   }
   return out;
@@ -1693,13 +1904,15 @@ stoppable($('#sGo'), async job => {
   let done = 0;
   try {
     status('Récupération de tes parties sur chess.com…'); progress(0);
-    const games = await fetchGames(+$('#sN').value, $('#sTc').value);
+    const gen = userGen, games = await fetchGames(+$('#sN').value, $('#sTc').value);
+    if (gen !== userGen) return;   // pseudo changé : on ne mélange pas les parties de deux joueurs
     if (!GAMES.length) { GAMES = games.slice(0, 100); renderGameList(); fillGameSelect(); }
-    for (let k = 0; k < games.length && !job.stop; k++) {
+    for (let k = 0; k < games.length && !job.stop && gen === userGen; k++) {
       status(`Analyse de la partie ${k + 1}/${games.length} — ${CANDS.length} positions trouvées…`);
-      try { const A = await analyseGame(games[k], x => progress((k + x) / games.length)); CANDS.push(...findCandidates(A)); renderScanList(); done++; }
+      try { const A = await analyseGame(games[k], x => progress((k + x) / games.length)); if (gen !== userGen) break; CANDS.push(...findCandidates(A)); renderScanList(); done++; }
       catch (e) { console.warn(e); }
     }
+    if (gen !== userGen) return;
     status(`${job.stop ? 'Arrêté' : 'Terminé'} : ${done} parties analysées, ${CANDS.length} positions intéressantes.`); progress(1);
   } catch (e) { status('⚠️ ' + e.message); }
 });
@@ -1716,18 +1929,28 @@ function renderScanList() {
     || (CANDS.length ? '' : '<p class="muted">Lance une recherche pour voir les positions à ajouter.</p>');
   $('#sList').querySelectorAll('.cand').forEach(d => d.onclick = () => selectCand(CANDS[+d.dataset.j]));
 }
-function selectCand(c, reveal = false) {
+// aperçu d'une position trouvée : flèches rouge (coup joué) / verte (meilleur) / jaune (réponse qui punit),
+// et pour un mat « bien commencé puis raté », la position du coup raté
+function selectCand(c) {
   sSel = c; renderScanList();
-  const prev = c.i > 0 ? c.A.hist[c.i - 1] : null;
-  scg.set({ fen: c.fen, orientation: cname(c.color), lastMove: prev ? [prev.from, prev.to] : undefined, check: new Chess(c.fen).inCheck(),
-            drawable: { autoShapes: reveal ? (c.played === c.best ? [arrow(c.best, 'green')] : [arrow(c.played, 'red'), arrow(c.best, 'green')]) : [] } });
-  drawPbars('s', c.color, playersOf(c.G), clockAt(c.A.C, c.A.colors, c.i), c.color, c.fen);
+  const A = c.A, k = c.view ?? c.i, fen = A.fens[k], h = A.hist[k], prev = k > 0 ? A.hist[k - 1] : null;
+  const played = uciOf(h), best = A.evals[k].best, bestSan = sanOf(fen, best);
+  const shapes = [], leg = [];
+  if (c.cat === 'brilliant') { shapes.push(arrow(played, 'blue')); leg.push(`<b style="color:#26c2a3">bleu</b> : le coup brillant joué (${fig(h.san)}!!)`); }
+  else if (played === best) { shapes.push(arrow(best, 'green')); leg.push(`<b class="win">vert</b> : le coup joué, qui était le meilleur (${fig(h.san)})`); }
+  else {
+    shapes.push(arrow(played, 'red'), arrow(best, 'green'));
+    leg.push(`<b class="loss">rouge</b> : le coup joué (${fig(h.san)})`, `<b class="win">vert</b> : le meilleur (${fig(bestSan)})`);
+    if (c.reply) { shapes.push(arrow(c.reply, 'yellow')); leg.push(`<b style="color:#e6b422">jaune</b> : la réponse qui punissait (${fig(sanOf(A.fens[k + 1], c.reply))})`); }
+  }
+  scg.set({ fen, orientation: cname(c.color), lastMove: prev ? [prev.from, prev.to] : undefined, check: new Chess(fen).inCheck(),
+            drawable: { autoShapes: shapes } });
+  drawPbars('s', c.color, playersOf(c.G), clockAt(A.C, A.colors, k), h.color, fen);
   $('#sDetail').classList.remove('hidden');
-  $('#sDesc').innerHTML = `Trait aux <b>${c.color === 'w' ? 'Blancs' : 'Noirs'}</b>. ${reveal ? (c.played === c.best ? `<br>Le coup joué était le meilleur : <b>${fig(c.bestSan)}</b> (en vert).`
-    : `<br>En rouge : le coup joué (${fig(c.playedSan)}). En vert : le meilleur (${fig(c.bestSan)}).`) : '<br><span class="muted">Clique sur « Voir la réponse » pour afficher les flèches.</span>'}`;
+  $('#sDesc').innerHTML = `${c.desc}<br><span class="muted">${c.view != null ? `Position du coup raté (coup ${moveNoOf(fen)}). L'exo, lui, part du début du mat. ` : ''}`
+    + 'Sur l\'échiquier — ' + leg.join(' · ') + '.</span>';
   if (matchMedia('(max-width:860px)').matches) window.scrollTo({ top: 0, behavior: 'smooth' });
 }
-$('#sAnswer').onclick = () => sSel && selectCand(sSel, true);
 $('#sOpen').onclick = () => sSel && loadReview(sSel.G, sSel.i);
 $('#sAdd').onclick = () => {
   const c = sSel; if (!c) return;
@@ -1750,18 +1973,20 @@ function family(name) {
   const w = name.split(' '), k = w.findIndex(x => /^(Defense|Opening|Game|Gambit|Attack|System)$/.test(x));
   return k >= 0 ? w.slice(0, k + 1).join(' ') : w.slice(0, 3).join(' ');
 }
-async function fetchJSON(u) { const r = await fetch(u); if (r.status === 404) throw new Error('Joueur introuvable sur chess.com.'); if (!r.ok) throw new Error('Erreur API chess.com (' + r.status + ').'); return r.json(); }
+async function fetchJSON(u) { const r = await getRetry(u); if (r.status === 404) throw new Error('Joueur introuvable sur chess.com.'); if (!r.ok) throw new Error(`chess.com ne répond pas correctement (erreur ${r.status}), réessaie dans quelques minutes.`); return r.json(); }
 
 async function loadProfile() {
   const u = me(); if (!u) { $('#user').focus(); status("Entre d'abord ton pseudo chess.com tout en haut."); return; }
-  $('#pGo').disabled = true;
+  $('#pGo').disabled = true; const gen = userGen;
   try {
     status('Chargement de ton profil chess.com…'); progress(.1);
     const [pj, sj] = await Promise.all([fetchJSON(`https://api.chess.com/pub/player/${encodeURIComponent(u)}`), fetchJSON(`https://api.chess.com/pub/player/${encodeURIComponent(u)}/stats`)]);
+    if (gen !== userGen) return;   // pseudo changé entre-temps : on jette ce résultat
     renderPHead(pj, sj); progress(.3);
     status('Récupération de tes parties…');
-    PROF.loadedN = +$('#pN').value;
-    PROF.games = (await fetchGames(PROF.loadedN, $('#pTc').value)).filter(G => userColor(G));
+    const n = +$('#pN').value, games = (await fetchGames(n, $('#pTc').value)).filter(G => userColor(G));
+    if (gen !== userGen) return;
+    PROF.loadedN = n; PROF.games = games;
     PROF.opSel = null; renderPStats(); renderOpenings(); renderEngineStats();
     status(`${PROF.games.length} parties chargées.`); progress(1);
   } catch (e) { status('⚠️ ' + e.message); }
@@ -1825,7 +2050,7 @@ function renderPStats() {
   if (worst && scoreOf(worst) < .4) tips.push(`Ta pire ouverture : <b>${esc(worst.name)}</b> avec les ${PROF.opColor === 'w' ? 'Blancs' : 'Noirs'} (${Math.round(100 * scoreOf(worst))} % sur ${worst.n} parties).`);
   $('#pStats').innerHTML = `<div class="sec"><h4>Résultats sur tes ${gs.length} dernières parties</h4>${row('Toutes', all)}${row('Avec les Blancs', byCol.w)}${row('Avec les Noirs', byCol.b)}`
     + `${row('Contre plus fort (+50)', vs.fort)}${row('Contre niveau égal', vs.egal)}${row('Contre moins fort (−50)', vs.faible)}`
-    + (accN ? `<p class="muted">Précision moyenne chess.com : <b>${(accS / accN).toFixed(1)} %</b> (sur ${accN} parties revues sur chess.com)</p>` : '') + '</div>'
+    + (accN ? `<p class="muted">Précision moyenne donnée par chess.com : <b>${(accS / accN).toFixed(1)} %</b> (sur les ${accN} parties que tu as fait analyser sur chess.com ; la précision Stockfish plus bas est calculée ici, avec la formule de Lichess)</p>` : '') + '</div>'
     + (chart ? `<div class="sec"><h4>Évolution du classement (${tc})</h4>${chart}</div>` : '')
     + `<div class="sec"><h4>Comment se terminent tes parties</h4><div class="cols3">`
     + `<div><b class="win">Victoires (${all.w})</b>${howRows(winHow, all.w)}</div><div><b class="loss">Défaites (${all.l})</b>${howRows(lossHow, all.l)}</div><div><b class="draw">Nulles (${all.d})</b>${howRows(drawHow, all.d)}</div></div></div>`
@@ -1875,7 +2100,7 @@ $('#pGo').onclick = loadProfile;
 // --- statistiques Stockfish (sur les parties analysées)
 const nonPawnMat = fen => { let s = 0; for (const ch of fen.split(' ')[0]) { const t = ch.toLowerCase(); if ('nbrq'.includes(t) && t !== '/') s += VAL[t] || 0; } return s; };
 const phaseOf = (A, i) => i < 20 ? 'opening' : nonPawnMat(A.fens[i]) <= 26 ? 'endgame' : 'middle';
-function userAcc(A) { const c = userColor(A.G), xs = A.moves.filter((m, i) => A.hist[i].color === c && m.cls !== 'book'); return xs.length ? xs.reduce((a, m) => a + moveAcc(m.drop), 0) / xs.length : 100; }
+function userAcc(A) { return gameAcc(A, userColor(A.G)); }
 stoppable($('#pEGo'), async job => {
   const want = Math.min(9999, +$('#pEN').value);
   // il faut au moins autant de parties chargées que de parties à analyser
@@ -1883,15 +2108,15 @@ stoppable($('#pEGo'), async job => {
     if (+$('#pN').value < want) $('#pN').value = [...$('#pN').options].find(o => +o.value >= want)?.value || '9999';
     await loadProfile();
   } else if (!PROF.games.length) await loadProfile();
-  const list = PROF.games.slice(0, want); if (!list.length) return;
+  const list = PROF.games.slice(0, want), gen = userGen; if (!list.length) return;
   let done = 0;
   try {
-    for (let k = 0; k < list.length && !job.stop; k++) {
+    for (let k = 0; k < list.length && !job.stop && gen === userGen; k++) {
       status(`Analyse Stockfish ${k + 1}/${list.length}… (tu peux arrêter, ce qui est fait est gardé)`);
       try { PROF.A.set(list[k].key, await analyseGame(list[k], x => progress((k + x) / list.length))); done++; } catch (e) { console.warn(e); }
       if (k % 3 === 2) renderEngineStats();
     }
-    status(`${job.stop ? 'Arrêté' : 'Terminé'} : ${done} parties analysées.`); progress(1);
+    if (gen === userGen) { status(`${job.stop ? 'Arrêté' : 'Terminé'} : ${done} parties analysées.`); progress(1); }
   } finally { renderEngineStats(); renderOpenings(); }
 });
 function renderEngineStats() {
@@ -1910,7 +2135,7 @@ function renderEngineStats() {
     }
     for (const cd of findCandidates(A)) if (cd.cat === 'mate') cd.desc.includes("tu l'as trouvé") ? mateF++ : mateM++;
     const lb = A.moves.findIndex(m => m.cls !== 'book');
-    if (lb > 0 && A.hist[lb].color === c && A.moves[lb].drop >= 3) exits.push({ A, i: lb, drop: A.moves[lb].drop });
+    if (lb > 0 && A.hist[lb].color === c && A.moves[lb].drop >= 5) exits.push({ A, i: lb, drop: A.moves[lb].drop });
   }
   const avg = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null, n = As.length;
   const tile = (lbl, big, sub = '') => `<div class="tile"><div class="lbl">${lbl}</div><div class="big">${big}</div><div class="sub">${sub}</div></div>`;
@@ -1943,11 +2168,14 @@ function renderEngineStats() {
 const GH = 'https://api.github.com', GFILE = 'chess-coach-banque.json';
 const ghToken = () => localStorage.getItem('coach:ghToken') || '';
 async function gh(path, opt = {}) {
-  const r = await fetch(GH + path, { ...opt, headers: { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + ghToken(),
-    'X-GitHub-Api-Version': '2022-11-28', ...(opt.body ? { 'Content-Type': 'application/json' } : {}) } });
-  if (r.status === 401) throw new Error('jeton refusé par GitHub (expiré ou mal copié ?)');
-  if (r.status === 403 || r.status === 404) throw new Error("le jeton n'a pas le droit « Gists » (lecture et écriture)");
-  if (!r.ok) throw new Error('erreur GitHub ' + r.status);
+  const r = await getRetry(GH + path, { ...opt, headers: { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + ghToken(),
+    'X-GitHub-Api-Version': '2022-11-28', ...(opt.body ? { 'Content-Type': 'application/json' } : {}) } }, 'GitHub');
+  const fail = msg => Object.assign(new Error(msg), { status: r.status });
+  if (r.status === 401) throw fail('jeton refusé par GitHub (expiré ou mal copié ?)');
+  if (r.status === 404 && /^\/gists\/\w+$/.test(path)) throw fail('Gist introuvable');   // supprimé : on en recrée un
+  if (r.status === 403 || r.status === 404) throw fail("le jeton n'a pas le droit « Gists » (lecture et écriture)");
+  if (r.status >= 500) throw fail(`GitHub a un problème en ce moment (erreur ${r.status}), réessaie dans quelques minutes`);
+  if (!r.ok) throw fail('erreur GitHub ' + r.status);
   return r.json();
 }
 const stamp = p => p.upd || p.created || 0;
@@ -1972,16 +2200,24 @@ async function syncNow(quiet = false) {
   syncing = (async () => {
     try {
       msg('Synchro en cours…');
-      let id = localStorage.getItem('coach:gistId'), remote = { bank: [], del: {} };
+      let id = localStorage.getItem('coach:gistId'), remote = { bank: [], del: {} }, g = null;
+      if (id) {   // Gist connu : s'il a été supprimé sur GitHub, on le cherche / recrée
+        try { g = await gh('/gists/' + id); } catch (e) { if (e.status !== 404) throw e; id = null; localStorage.removeItem('coach:gistId'); }
+      }
       if (!id) {   // 1re fois sur cet appareil : on cherche un Gist déjà créé par un autre appareil
         for (let page = 1; page <= 5 && !id; page++) {
           const list = await gh(`/gists?per_page=100&page=${page}`);
           id = list.find(g => g.files?.[GFILE])?.id; if (list.length < 100) break;
         }
+        if (id) g = await gh('/gists/' + id);
       }
-      if (id) {
-        const g = await gh('/gists/' + id), f = g.files?.[GFILE];
-        if (f) { const txt = f.truncated ? await (await fetch(f.raw_url)).text() : f.content; try { remote = JSON.parse(txt); } catch {} }
+      const f = g?.files?.[GFILE];
+      if (f) {
+        // contenu illisible (coupure, erreur serveur) : on arrête tout plutôt que d'écraser la banque en ligne
+        let txt = f.content;
+        if (f.truncated) { const r = await getRetry(f.raw_url, {}, 'GitHub'); if (!r.ok) throw new Error(`lecture du Gist impossible (erreur ${r.status}), rien n'a été modifié`); txt = await r.text(); }
+        try { remote = JSON.parse(txt); } catch { throw new Error("le Gist est illisible, rien n'a été modifié (réessaie plus tard)"); }
+        if (!Array.isArray(remote.bank)) throw new Error("le Gist n'a pas le bon format, rien n'a été modifié");
       }
       const before = JSON.stringify([BANK, DEL]);
       const { bank, del } = mergeBanks(BANK, remote.bank || [], DEL, remote.del || {});
@@ -1990,7 +2226,11 @@ async function syncNow(quiet = false) {
       if (!id) id = (await gh('/gists', { method: 'POST', body: JSON.stringify({ description: "Chess.review — ma banque d'exos", public: false, files: { [GFILE]: { content: payload } } }) })).id;
       else if (!remoteSame) await gh('/gists/' + id, { method: 'PATCH', body: JSON.stringify({ files: { [GFILE]: { content: payload } } }) });
       localStorage.setItem('coach:gistId', id);
-      BANK = bank; DEL = del;
+      // un exo ajouté, réussi ou supprimé PENDANT l'envoi n'est pas dans « bank » : on le refusionne au lieu de l'écraser,
+      // et on relance une synchro pour l'envoyer aussi
+      const changedDuring = JSON.stringify([BANK, DEL]) !== before;
+      ({ bank: BANK, del: DEL } = changedDuring ? mergeBanks(BANK, bank, DEL, del) : { bank, del });
+      if (changedDuring) setTimeout(() => syncSoon(), 0);
       if (JSON.stringify([BANK, DEL]) !== before) {
         saveBank(false);
         if (T && !BANK.some(p => p.id === T.p.id)) T = null; else if (T) T.p = BANK.find(p => p.id === T.p.id);
@@ -2031,7 +2271,9 @@ $('#flip').onclick = () => {
   else if (curTab === 'bank' && T) { T.orient = other(T.orient); tRender(); }
 };
 document.addEventListener('keydown', e => {
-  if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName) || document.querySelector('dialog[open]')) return;
+  // les flèches restent actives quand une case à cocher a le focus (seuls les champs texte et les listes les utilisent)
+  const tg = e.target, isBox = tg.tagName === 'INPUT' && ['checkbox', 'radio'].includes(tg.type);
+  if ((!isBox && ['INPUT', 'SELECT', 'TEXTAREA'].includes(tg.tagName)) || document.querySelector('dialog[open]')) return;
   const map = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: 'first', ArrowDown: 'last' }; if (!(e.key in map)) return;
   e.preventDefault(); nav(map[e.key]);
 });
@@ -2049,7 +2291,24 @@ $('#depth').onchange = () => localStorage.setItem('coach2:depth', depthNow());
 $('#gear').onclick = () => $('#setDlg').showModal();
 $('#setOk').onclick = () => $('#setDlg').close();
 $('#user').value = localStorage.getItem('coach:user') || '';
-$('#user').addEventListener('keydown', e => { if (e.key === 'Enter') { showTab('review'); $('#rLoadGames').click(); } });
+// changement de pseudo : on repart de zéro (parties, recherche, profil) au lieu de garder ceux du joueur d'avant.
+// Les analyses Stockfish déjà faites restent en cache : elles dépendent de la partie, pas du joueur.
+let lastUser = me();
+function onUserChange() {
+  const u = me(); if (u === lastUser) return;
+  lastUser = u; userGen++; localStorage.setItem('coach:user', $('#user').value.trim());
+  GAMES = []; renderGameList(); fillGameSelect();
+  CANDS = []; sSel = null; sFilter = 'all'; $('#sDetail').classList.add('hidden'); renderScanList();
+  scg.set({ fen: START, lastMove: undefined, check: false, drawable: { autoShapes: [] } }); drawPbars('s', 'w', null, null, 'w', START);
+  PROF.games = []; PROF.loadedN = 0; PROF.opSel = null;
+  $('#pHead').innerHTML = '<span class="muted">Clique sur « Charger mes stats ».</span>';
+  ['#pRatings', '#pStats', '#pEngine', '#pOpen', '#pOpGames'].forEach(s => $(s).innerHTML = ''); $('#pOpGamesCard').classList.add('hidden');
+  progress(0);
+  status(u ? `Pseudo : ${$('#user').value.trim()}. Charge ses parties pour commencer.` : 'Entre ton pseudo chess.com en haut.');
+  if (u && curTab === 'profile') loadProfile();
+}
+$('#user').addEventListener('change', onUserChange);
+$('#user').addEventListener('keydown', e => { if (e.key === 'Enter') { onUserChange(); showTab('review'); $('#rLoadGames').click(); } });
 renderGameList(); renderBank(); renderScanList(); saveBank();
 status("Entre ton pseudo en haut, puis « Charger mes dernières parties » pour analyser une partie.");
 setTimeout(() => loadBook().catch(() => status("⚠️ Livre d'ouvertures indisponible (pas de connexion ?) : les coups théoriques ne seront pas marqués.")), 300);
