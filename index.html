@@ -1638,7 +1638,7 @@ function tStart(p) {
   const s = p.source;
   $('#tCtx').innerHTML = `<b>${esc(p.title)}</b>` + (s ? ` · ${s.date ? new Date(s.date).toLocaleDateString('fr-FR') : ''}` + (s.url ? ` · <a href="${esc(s.url)}" target="_blank" rel="noopener">partie</a>` : '') : '')
     + (p.note ? `<br>📝 ${esc(p.note)}` : '');
-  $('#tSol').textContent = 'Solution';
+  tSolLabel();
   tFb(isMateP(p) ? `Trouve le mat en ${p.mateN}.` : 'Trouve le meilleur coup.');
   if (p.prevFen && p.lastMove) {
     T.pos = [{ fen: p.prevFen }, { fen: p.fen, lastMove: p.lastMove, san: p.prevSan || '…', color: other(p.color), no: moveNoOf(p.prevFen) }];
@@ -1679,8 +1679,13 @@ function tRender(shapes = []) {
     if (gv) scrollInto(box.querySelector('.m.on'), box);
   }
   // barre d'éval (cachée pendant l'exo)
+  // « Meilleurs coups » : flèches du meilleur coup (calculées avec la barre, sans redessiner l'échiquier)
+  const wantArrows = T.arrows && T.mode === 'free' && !gv && !shapes.length && !ch.isGameOver(), T_ = T;
   if (T.mode === 'puzzle' && !gv) setBar('bBar', pos.fen, null, T.orient, true);
-  else evalFen(pos.fen).then(e => { if (T && tShown() === pos.fen) setBar('bBar', pos.fen, e, T.orient); }).catch(() => {});
+  else evalFen(pos.fen, undefined, wantArrows ? 2 : 1).then(e => {
+    if (T !== T_ || tShown() !== pos.fen) return;
+    setBar('bBar', pos.fen, e, T.orient); if (wantArrows) tcg.setAutoShapes(bestShapes(e));
+  }).catch(() => {});
 }
 const tShown = () => T.gview != null && T.g ? T.g.fens[T.gview] : tFen();
 function tNav(i, abs = false) {
@@ -1776,10 +1781,11 @@ function tWrong(u) {
   T.busy = true; tRender();
   setTimeout(() => { if (T?.tok !== tok) return; T.pos.pop(); T.ply = T.pos.length - 1; T.busy = false; tRender(); }, 650);
 }
-const FREE_TXT = () => '<br><span class="muted">Tu peux continuer à jouer, remonter les coups avec ◀ ▶, cliquer sur « Voir la suite »'
-  + (T?.g ? ', ou revoir toute la partie dans « Coups de la partie » plus bas.' : '.') + '</span>';
+const FREE_TXT = () => '<br><span class="muted">Tu peux continuer à jouer à la main (les deux camps) et remonter les coups avec ◀ ▶. '
+  + '« ↗ Meilleurs coups » les montre en vert (plus clair : presque aussi bon), « ↺ Recommencer » remet l\'exo au départ'
+  + (T?.g ? '. Toute la partie est dans « Coups de la partie » plus bas.' : '.') + '</span>';
 function tFinish() {
-  T.mode = 'free'; T.busy = false; $('#tSol').textContent = 'Voir la suite'; tRender();
+  T.mode = 'free'; T.busy = false; tSolLabel(); tRender();
   const ch = new Chess(tFen());
   if ($('#sfReply').checked && tAtEnd() && ch.turn() !== T.p.color && !ch.isGameOver()) setTimeout(() => T?.mode === 'free' && !T.busy && T.gview == null && tEngineReply(), 500);
 }
@@ -1812,11 +1818,39 @@ function tPlayLine(fromPly, line, msg) {
   setTimeout(step, 400);
 }
 const sanLine = s => s.map(x => fig(x)).join(' ');
+// Longueur de la combinaison restante, avec la même règle que onTrainMove : on continue seulement si le coup suivant
+// du joueur est une prise, un échec ou un mat (4 coups du joueur au plus) ; pour un mat, jusqu'au mat.
+// (la ligne enregistrée est la suite complète de Stockfish, souvent bien plus longue que l'exo)
+function pzLen(fen, line, p, userMoves, mateLeft) {
+  if (isMateP(p)) return Math.min(line.length, 2 * mateLeft - 1);
+  const t = new Chess(fen); let n = 0, um = userMoves;
+  while (n < line.length && tryMove(t, line[n])) {
+    n++; um++;
+    const rep = line[n], next = line[n + 1];
+    if (p.theme === 'Ouverture / théorie' || um >= 4 || !rep || !next) break;
+    const t2 = new Chess(t.fen()), m1 = tryMove(t2, rep), m2 = m1 && tryMove(t2, next);
+    if (!(m2 && (m2.captured || m2.san.includes('+') || m2.san.includes('#')))) break;
+    tryMove(t, rep); n++;
+  }
+  return n;
+}
 $('#tSol').onclick = () => {
   if (!T || T.busy) return;
-  if (T.mode === 'puzzle') { tCount(false); tNav('last'); tPlayLine(T.ply, T.line, s => `Solution : <b>${sanLine(s)}</b>`); }
-  else tPlayLine(T.startPly, T.p.line, s => `Suite conseillée par Stockfish :<br><b>${sanLine(s)}</b>`);
+  if (T.mode === 'puzzle') {
+    tCount(false); tNav('last');
+    tPlayLine(T.ply, T.line.slice(0, pzLen(tFen(), T.line, T.p, T.userMoves, T.mateLeft)), s => `Solution : <b>${sanLine(s)}</b>`);
+  }
+  // après l'exo : « Meilleurs coups » allume les flèches du meilleur coup (re-clic : les éteint).
+  // Pas de 2e « Recommencer » ici : il y en a déjà un sous l'échiquier (#tRetry).
+  else { T.arrows = !T.arrows; tSolLabel(); tRender(); }
 };
+function tSolLabel() {
+  const b = $('#tSol'), free = T?.mode === 'free';
+  b.textContent = !free ? 'Solution' : (T.arrows ? '✓ ' : '↗ ') + 'Meilleurs coups';
+  b.classList.toggle('primary', free && !!T.arrows);
+  b.title = !free ? '' : T.arrows ? 'Flèche verte : le meilleur coup (plus claire : presque aussi bon). Clique pour les cacher.'
+                                  : 'Affiche en vert le meilleur coup de chaque position pendant que tu joues';
+}
 $('#tGame').onclick = async () => {
   if (!T || T.busy) return;
   const p = T.p;
@@ -1830,12 +1864,14 @@ $('#tGame').onclick = async () => {
   }
   // On suit la partie depuis la position de l'exo jusqu'au premier coup du joueur qui gâche tout :
   // pour un mat, le premier coup après lequel le mat n'est plus forcé ; sinon, le premier coup qui perd plus de 5 % de chances de gain.
+  // On ne regarde que les coups couverts par l'exo (même longueur que « Solution »), pas toute la suite de la partie.
   const tok = T.tok, g = T.g, k0 = p.game.ply, mate = isMateP(p), moves = p.game.moves;
+  const span = Math.max(1, pzLen(p.fen, p.line || [], p, 0, p.mateN));
   T.busy = true; tFb('Stockfish relit la suite de la partie…');
   let fail = null, best = null, checked = k0;
   try {
     await engReady();
-    for (let j = k0; j < g.san.length && j < k0 + 30; j++) {
+    for (let j = k0; j < g.san.length && j < k0 + span; j++) {
       if (g.color[j] !== p.color) continue;
       const eb = await evalFen(g.fens[j]), ea = await evalFen(g.fens[j + 1]);
       if (T?.tok !== tok) return;
