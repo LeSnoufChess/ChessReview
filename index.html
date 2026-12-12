@@ -570,12 +570,13 @@ async function engReady() {
   return e;
 }
 const evalCache = new Map();
-function evalFen(fen, depth = Math.min(depthNow(), 16)) {
+// mpv = 2 : donne aussi le 2e meilleur coup (r.alt)
+function evalFen(fen, depth = Math.min(depthNow(), 16), mpv = 1) {
   const ch = new Chess(fen);
   if (ch.isCheckmate()) return Promise.resolve({ cp: null, mate: 0, pv: [], best: null });
   if (ch.isStalemate() || ch.isInsufficientMaterial()) return Promise.resolve({ cp: 0, mate: null, pv: [], best: null });
-  const k = fen + '|' + depth + '|' + engKey();
-  if (!evalCache.has(k)) evalCache.set(k, eng().analyse(fen, depth, true).catch(e => { evalCache.delete(k); throw e; }));
+  const k = fen + '|' + depth + '|' + engKey() + '|' + mpv;
+  if (!evalCache.has(k)) evalCache.set(k, eng().analyse(fen, depth, true, mpv).catch(e => { evalCache.delete(k); throw e; }));
   return evalCache.get(k);
 }
 
@@ -1292,7 +1293,7 @@ function startRetry() {
 }
 function retryLoad() {
   const X = R.retry, i = X.list[X.k], h = i > 0 ? R.hist[i - 1] : null;
-  Object.assign(X, { i, fen: R.fens[i], last: h ? [h.from, h.to] : undefined, state: 'ask', tries: 0, hint: false, busy: false, sfBusy: false,
+  Object.assign(X, { i, fen: R.fens[i], last: h ? [h.from, h.to] : undefined, state: 'ask', tries: 0, hint: false, busy: false,
                      shapes: [], msg: '', line: null, li: 0, play: false });
   R.ply = i; renderReview();
 }
@@ -1314,27 +1315,21 @@ function retryShowSolution() {
     msg: `La solution était <b>${fig(mv.san)}</b> <span class="muted">(suite : ${sanSeq(R.fens[X.i], e0.pv, 4)})</span>.` });
   moveSound(mv, true); renderReview();
 }
-// « Jouer la position » : la partie continue depuis le bon coup, toi contre Stockfish
-function retryPlay() { const X = R.retry; X.play = true; renderReview(); retrySfMaybe(300); }
+// « Jouer la position » : tu continues la partie à la main (les deux camps), guidé par les flèches de Stockfish
+function retryPlay() { R.retry.play = true; renderReview(); }
 // coup joué dans la suite (après avoir trouvé)
 function retryContMove(from, to) {
   const X = R.retry, cur = X.line[X.li], mv = tryMove(new Chess(cur.fen), from + to + 'q');
   if (!mv) return renderReview();
   X.line.length = X.li + 1; X.line.push({ fen: mv.after, last: [mv.from, mv.to], m: mv }); X.li++;
-  moveSound(mv, mv.color === X.color); renderReview(); retrySfMaybe();
+  moveSound(mv, mv.color === X.color); renderReview();
 }
-// Stockfish répond pour l'adversaire (partie lancée et on est au bout de la suite)
-async function retrySfMaybe(delay = 0) {
-  const X = R?.retry; if (!X || X.state !== 'done' || !X.play || X.sfBusy || X.li !== X.line.length - 1) return;
-  const p = X.line[X.li], ch = new Chess(p.fen); if (ch.turn() === X.color || ch.isGameOver()) return;
-  X.sfBusy = true; renderReview();
-  let ev = null; try { [ev] = await Promise.all([evalFen(p.fen), new Promise(r => setTimeout(r, delay))]); } catch {}
-  if (R?.retry !== X) return;
-  X.sfBusy = false; if (ev) p.ev = ev;
-  const still = X.state === 'done' && X.line?.[X.li] === p && X.li === X.line.length - 1;   // rien n'a bougé entre-temps
-  const mv = still && ev?.best && tryMove(new Chess(p.fen), ev.best);
-  if (mv) { X.line.push({ fen: mv.after, last: [mv.from, mv.to], m: mv }); X.li++; moveSound(mv, false); }
-  renderReview();
+// flèches de la position : verte = meilleur coup ; plus claire = 2e coup s'il est presque aussi bon (≤ 3 % de chances de gain d'écart)
+function bestShapes(ev) {
+  if (!ev?.best) return [];
+  const s = [arrow(ev.best, 'green')];
+  if (ev.alt?.best && ev.alt.best !== ev.best && winPct(toCp(ev)) - winPct(toCp(ev.alt)) <= 3) s.push(arrow(ev.alt.best, 'paleGreen'));
+  return s;
 }
 function retryNav(d) {
   const X = R.retry; if (X.state !== 'done') return;
@@ -1342,10 +1337,10 @@ function retryNav(d) {
   X.li = Math.max(0, Math.min(n, d === 'first' ? 0 : d === 'last' ? n : old + d));
   if (X.li === old) return;
   if (X.li === old + 1) { const m = X.line[X.li].m; moveSound(m, m?.color === X.color); }
-  renderReview(); retrySfMaybe();
+  renderReview();
 }
 async function onRetryMove(from, to) {
-  const X = R.retry; if (X.state === 'done' && X.play && !X.sfBusy) return retryContMove(from, to);
+  const X = R.retry; if (X.state === 'done' && X.play) return retryContMove(from, to);
   if (X.state !== 'ask' || X.busy) return renderReview();
   const i = X.i, fen0 = R.fens[i], ch = new Chess(fen0), mv = tryMove(ch, from + to + 'q');
   if (!mv) return renderReview();
@@ -1377,20 +1372,26 @@ async function onRetryMove(from, to) {
 function renderRetry() {
   const X = R.retry, done = X.state === 'done', P = done ? X.line[X.li] : { fen: X.fen, last: X.last }, ch = new Chess(P.fen);
   const over = ch.isGameOver();
-  // qui peut bouger : pendant la recherche, ton camp ; après « Jouer la position », ton camp quand c'est ton tour (Stockfish joue l'autre)
+  // qui peut bouger : pendant la recherche, ton camp ; après « Jouer la position », les deux camps (à la main)
   // (la position de l'erreur, X.li = 0, se regarde seulement : flèches rouge = coup de la partie, verte = meilleur)
-  const mover = X.state === 'ask' ? (X.busy ? null : X.color)
-            : done && X.play && X.li > 0 && !X.sfBusy && !over && ch.turn() === X.color ? X.color : null;
-  const g = R.hist[X.i], shapes = !done ? X.shapes : X.li === 0 ? [arrow(uciOf(g), 'red'), arrow(R.evals[X.i].best, 'green')] : X.li === 1 ? X.shapes : [];
+  const mover = X.state === 'ask' ? (X.busy ? null : X.color) : done && X.play && X.li > 0 && !over ? ch.turn() : null;
+  const g = R.hist[X.i], gArrow = arrow(uciOf(g), 'red'), atErr = X.fen === R.fens[X.i];
+  // pendant la recherche, ton coup de la partie est montré en rouge ; en jouant la position, les flèches du meilleur coup
+  const shapes = !done ? (atErr ? [gArrow, ...X.shapes] : [])
+               : X.li === 0 ? [gArrow, arrow(R.evals[X.i].best, 'green')]
+               : X.play ? bestShapes(P.ev) : X.li === 1 ? X.shapes : [];
   rcg.set({ fen: P.fen, orientation: cname(R.orient), turnColor: cname(ch.turn()), lastMove: P.last, check: ch.inCheck(),
             movable: { color: mover ? cname(mover) : undefined, dests: mover ? dests(ch) : new Map() }, drawable: { autoShapes: shapes } });
   drawPbars('r', R.orient, playersOf(R.G), clockAt(R.C, R.colors, X.i), ch.turn(), P.fen);
-  // barre d'évaluation : cachée tant qu'on cherche ; ensuite celle de la position affichée (calculée à la demande)
+  // barre d'évaluation : cachée tant qu'on cherche ; ensuite celle de la position affichée (calculée à la demande, avec le 2e coup pour les flèches)
   if (X.state === 'ask') setBar('rBar', R.fens[X.i], null, R.orient, true);
   else if (done && X.li === 0) setBar('rBar', R.fens[X.i], R.evals[X.i], R.orient);
   else if (done && !over) {
     if (P.ev) setBar('rBar', P.fen, P.ev, R.orient);
-    else evalFen(P.fen).then(ev => { P.ev = ev; if (R?.retry === X && X.line?.[X.li] === P) setBar('rBar', P.fen, ev, R.orient); }).catch(() => {});
+    else evalFen(P.fen, undefined, 2).then(ev => {
+      P.ev = ev; if (R?.retry !== X || X.line?.[X.li] !== P) return;
+      setBar('rBar', P.fen, ev, R.orient); if (X.play) rcg.setAutoShapes(bestShapes(ev));   // sans tout redessiner (une pièce peut être en main)
+    }).catch(() => {});
   }
   $('#rBadge').classList.add('hidden'); $('#rBack').classList.add('hidden');
   const n = X.list.length, h = R.hist[X.i], m = R.moves[X.i], btn = (act, txt, cls = '', tip = '') => `<button class="small ${cls}" data-act="${act}"${tip ? ` title="${tip}"` : ''}>${txt}</button>`;
@@ -1403,17 +1404,17 @@ function renderRetry() {
       + `<div class="btns" style="margin-top:8px">${btn('prev2', '◀ Revoir la dernière')}${btn('again', '↺ Recommencer')}${btn('quit', '↩ Retour à l\'analyse', 'primary')}</div>`;
   } else {
     s = `<b>🎯 Erreur ${X.k + 1} / ${n}</b> <span class="muted">— coup ${moveLabel(X.i)}</span>`
-      + `<br>Dans la partie, tu as joué ${icon(m.cls)} <b>${fig(h.san)}</b> <span class="muted">(${CLS[m.cls].label.toLowerCase()}, −${m.drop.toFixed(0)} %)</span>.`
+      + `<br>Dans la partie, tu as joué ${icon(m.cls)} <b>${fig(h.san)}</b> <span class="muted">(${CLS[m.cls].label.toLowerCase()}, −${m.drop.toFixed(0)} %${X.state === 'ask' ? ', flèche rouge' : ''})</span>.`
       + (X.state === 'ask' ? `<br>Trouve mieux pour les ${X.color === 'w' ? 'Blancs' : 'Noirs'}.` : '')
       + (X.msg ? `<div style="margin-top:6px">${X.msg}</div>` : '');
     if (done) {
       let why = []; try { why = explainMove(R, X.i).filter(x => !/^L'évaluation/.test(x)); } catch {}
       if (why.length) s += `<div class="muted" style="margin-top:6px">Pourquoi ${fig(h.san)} était une erreur :</div><ul class="why">${why.map(x => `<li>${x}</li>`).join('')}</ul>`;
-      if (X.play && over && X.li === X.line.length - 1)
-        s += `<div style="margin-top:6px"><b>${ch.isCheckmate() ? (ch.turn() === X.color ? 'Échec et mat : Stockfish gagne.' : 'Échec et mat : tu gagnes !') : 'Partie nulle.'}</b></div>`;
-      // un seul bouton : « Jouer la position » lance la partie contre Stockfish, puis devient « Recommencer » (retour à l'erreur, à retrouver)
-      const playBtn = X.play ? btn('restart', '↺ Recommencer', '', 'Arrête la partie contre Stockfish et remet cette erreur à son départ')
-                             : btn('play', '♟ Jouer la position', '', 'Continue la partie d\'ici : tu joues ton camp, Stockfish joue l\'adversaire');
+      if (X.play) s += `<div class="muted" style="margin-top:6px">${over ? `<b>${ch.isCheckmate() ? `Échec et mat : ${ch.turn() === 'w' ? 'les Noirs' : 'les Blancs'} gagnent.` : 'Partie nulle.'}</b>`
+        : 'Joue les deux camps. Flèche verte : le meilleur coup (plus claire : presque aussi bon).'}</div>`;
+      // un seul bouton : « Jouer la position » permet de continuer à la main, puis devient « Recommencer » (retour à l'erreur, à retrouver)
+      const playBtn = X.play ? btn('restart', '↺ Recommencer', '', 'Remet cette erreur à son départ')
+                             : btn('play', '♟ Jouer la position', '', 'Continue la partie d\'ici à la main (les deux camps), avec la flèche du meilleur coup');
       s += `<div class="btns" style="margin-top:8px">${playBtn}${btn('add', '➕ Ajouter à mes exos')}${btn('next', X.k + 1 < n ? 'Suivante ▶' : 'Voir le bilan ▶', 'primary')}</div>`;
     } else s += `<div class="btns" style="margin-top:8px">${btn('hint', '💡 Indice')}${btn('sol', '👁 Solution')}${btn('skip', 'Passer ▶')}</div>`;
     s += `<div class="btns" style="margin-top:6px">${X.k > 0 ? btn('prev', '◀ Précédente') : ''}${quit}</div>`;
