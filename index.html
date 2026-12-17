@@ -4,6 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#312e2b">
+<!-- installable comme une application (Android : menu Chrome ⋮ → « Ajouter à l'écran d'accueil » → Installer) -->
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="mobile-web-app-capable" content="yes">
 <title>Chess.review — analyse, banque d'exos</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/chessground@9.2.1/assets/chessground.base.css">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/chessground@9.2.1/assets/chessground.cburnett.css">
@@ -1502,7 +1507,7 @@ function openAdd(o) {
   $('#dTurn').textContent = `Trait aux ${c === 'w' ? 'Blancs' : 'Noirs'} : c'est ce camp qui devra trouver le bon coup.`;
   $('#dTitle').value = o.title || ''; $('#dTheme').value = o.theme || 'Auto'; $('#dNote').value = o.note || '';
   const dup = BANK.find(p => epd(p.fen) === epd(o.fen));
-  $('#dMsg').textContent = dup ? `⚠️ Cette position est déjà dans tes exos (« ${dup.title} »).` : '';
+  $('#dMsg').textContent = dup ? `⚠️ Cette position est déjà dans tes exos (« ${dup.title} ») : l'enregistrer remplacera l'ancien (ses stats repartent à zéro).` : '';
   $('#addDlg').showModal();
   dcg.set({ fen: o.fen, orientation: cname(c), lastMove: o.lastMove }); setTimeout(() => dcg.redrawAll(), 30);
 }
@@ -1525,8 +1530,11 @@ $('#dSave').onclick = async () => {
       played: o.played || null, playedSan: o.playedSan || null, prevFen: o.prevFen || null, lastMove: o.lastMove || null, prevSan: o.prevSan || null,
       source: o.source || null, players: o.ctx?.players || null, clocks: o.ctx?.clocks || null, game: o.ctx?.game || null,
       created: Date.now(), upd: Date.now(), tries: 0, ok: 0, last: null };
+    // même position déjà dans la banque : le nouvel exo remplace l'ancien (marqué supprimé, pour que la synchro le retire partout)
+    const olds = BANK.filter(q => epd(q.fen) === epd(o.fen)), keep = BANK.slice(), keepDel = { ...DEL };
+    for (const q of olds) { BANK.splice(BANK.indexOf(q), 1); DEL[q.id] = Date.now(); }
     BANK.push(p);
-    if (!saveBank()) { BANK.pop(); throw new Error("Plus de place dans le navigateur pour enregistrer l'exo (supprime-en quelques-uns ou exporte ta banque)."); }
+    if (!saveBank()) { BANK.length = 0; BANK.push(...keep); for (const k of Object.keys(DEL)) if (!(k in keepDel)) delete DEL[k]; throw new Error("Plus de place dans le navigateur pour enregistrer l'exo (supprime-en quelques-uns ou exporte ta banque)."); }
     $('#addDlg').close(); toast('✓ Ajouté à tes exos : ' + p.title); play('notify');
     renderBank(); renderScanList();
   } catch (err) { if (ADD === o) $('#dMsg').textContent = '⚠️ ' + err.message; }
@@ -2288,12 +2296,13 @@ function mergeBanks(a, b, delA, delB) {
   const del = { ...delB }; for (const k in delA) del[k] = Math.max(del[k] || 0, delA[k]);
   const m = new Map();
   for (const p of [...b, ...a]) { const q = m.get(p.id); if (!q || stamp(p) >= stamp(q)) m.set(p.id, p); }
+  // une même position ajoutée deux fois : on garde la plus récemment ajoutée (elle remplace l'ancienne)
   const seen = new Set(), bank = [];
-  for (const p of [...m.values()].sort((x, y) => (x.created || 0) - (y.created || 0))) {
+  for (const p of [...m.values()].sort((x, y) => (y.created || 0) - (x.created || 0))) {
     if (del[p.id] && del[p.id] >= stamp(p)) continue;
     const k = epd(p.fen); if (seen.has(k)) continue; seen.add(k); bank.push(p);
   }
-  return { bank, del };
+  return { bank: bank.reverse(), del };
 }
 let syncing = null, syncT = null;
 function syncSoon() { if (ghToken() && $('#ghAuto').checked) { clearTimeout(syncT); syncT = setTimeout(() => syncNow(true), 2500); } }
@@ -2416,6 +2425,8 @@ $('#user').addEventListener('keydown', e => { if (e.key === 'Enter') { onUserCha
 renderGameList(); renderBank(); renderScanList(); saveBank();
 status("Entre ton pseudo en haut, puis « Charger mes dernières parties » pour analyser une partie.");
 setTimeout(() => loadBook().catch(() => status("⚠️ Livre d'ouvertures indisponible (pas de connexion ?) : les coups théoriques ne seront pas marqués.")), 300);
+// application installable (voir sw.js) ; sans effet si le fichier est ouvert directement depuis le disque
+if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
 window.__coach = { PROF, eng, mergeBanks, syncNow, get R() { return R; }, get T() { return T; }, get BANK() { return BANK; }, get CANDS() { return CANDS; }, loadReview, normPgn, openAdd, showTab };
 </script>
 </body>
