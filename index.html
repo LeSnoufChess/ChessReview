@@ -220,6 +220,8 @@
   .brow { display:grid; grid-template-columns:minmax(110px, 38%) 1fr 64px; gap:8px; align-items:center; font-size:13px; margin:5px 0; }
   .brow.click { cursor:pointer; border-radius:4px; padding:2px 4px; } .brow.click:hover { background:var(--panel2); } .brow.on { background:#3d4a2d; }
   .brow .v { text-align:right; font-weight:700; }
+  .brow.l1 { margin-top:12px; font-weight:700; font-size:14px; } .brow.l2 > span:first-child { padding-left:22px; }
+  .brow .opn { display:block; font-size:11px; font-weight:400; line-height:1.3; } .brow .opwho { font-size:11px; font-weight:400; color:var(--muted, #999); }
   .dash { overflow-x:hidden; } .dash > *, .sec { min-width:0; }
   .cols3 { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:14px; }
   .brow.sm { grid-template-columns:minmax(0, 1.2fr) minmax(0, 1fr) 26px; }
@@ -491,8 +493,7 @@ const U19 = 'https://unpkg.com/stockfish@19.0.1/bin/';
 const ENGINES = {
   sf19lite: { label: 'Recommandé — Stockfish 19 lite (2 Mo)', script: U19 + 'stockfish-19-lite-single.js', wasm: U19 + 'stockfish-19-lite-single.wasm', depth: 14 },
   sf19:     { label: 'Maximum — Stockfish 19 complet (100 Mo)', script: U19 + 'stockfish-19-single.js', wasm: U19 + 'stockfish-19-single.wasm', depth: 14 },
-  sf10:     { label: 'Léger — Stockfish 10 (vieux PC)', script: 'https://cdnjs.cloudflare.com/ajax/libs/stockfish.js/10.0.2/stockfish.js', depth: 10 },
-};
+};   // (Stockfish 10 « vieux PC » retiré : trop imprécis, il faussait les solutions des exos)
 class Engine {
   constructor(key) {
     const def = ENGINES[key]; this.key = key;
@@ -1759,7 +1760,17 @@ async function onTrainMove(from, to) {
     const after = 100 - winPct(toCp(ev));
     if (p.theme === 'Ouverture / théorie' && BOOK?.has(epd(ch.fen()))) return tSolved(`<b>${fig(mv.san)}</b> est un coup théorique, parfait.`);
     if (T.userMoves === 0 && p.before - after < 4) return tSolved(`Très bon coup aussi ! Stockfish préférait <b>${fig(sanOf(fenBefore, expected))}</b>.`);
-    if (T.userMoves > 0 && after >= 65) return tSolved();
+    // coups suivants : même règle que le 1er coup, comparé au coup attendu (avant : tout coup encore « gagnant »,
+    // ≥ 65 %, passait, même s'il laissait filer une tour, ex. +2.4 au lieu de +5.1)
+    if (T.userMoves > 0) {
+      let evE; T.busy = true;
+      try { const ce = new Chess(fenBefore); tryMove(ce, expected); evE = await eng().analyse(ce.fen(), Math.max(depthNow(), 14), true, 1); }
+      catch (e) { if (T?.tok === tok) { tFb('Erreur moteur : ' + esc(e.message)); T.busy = false; } return; }
+      if (T?.tok !== tok) return; T.busy = false;
+      const best = 100 - winPct(toCp(evE));
+      if (best - after < 4) return tSolved(`Très bon coup aussi ! Stockfish préférait <b>${fig(sanOf(fenBefore, expected))}</b>.`);
+      if (after >= 65) return tWrong(u, 'Tu restes mieux, mais il y a beaucoup plus fort ici. Réessaie, ou demande un indice.');
+    }
     return tWrong(u);
   }
   T.userMoves++;
@@ -1783,9 +1794,9 @@ async function tEngineReply() {
   tRender();
   const ch = new Chess(tFen()); if (ch.isCheckmate()) tFb(`<span class="big">Échec et mat</span>${ch.turn() === T.p.color ? "Stockfish t'a maté." : 'Tu as maté Stockfish !'}`);
 }
-function tWrong(u) {
+function tWrong(u, why = '') {
   const tok = T.tok, p = T.p; T.failed = true; play('incorrect');
-  tFb(`<span class="big">✗ Pas ça</span>` + (u === p.played && T.userMoves === 0 ? "C'est justement le coup joué dans la partie ! Cherche autre chose." : 'Réessaie, ou demande un indice.'), 'ko');
+  tFb(`<span class="big">✗ Pas ça</span>` + (u === p.played && T.userMoves === 0 ? "C'est justement le coup joué dans la partie ! Cherche autre chose." : why || 'Réessaie, ou demande un indice.'), 'ko');
   T.busy = true; tRender();
   setTimeout(() => { if (T?.tok !== tok) return; T.pos.pop(); T.ply = T.pos.length - 1; T.busy = false; tRender(); }, 650);
 }
@@ -2158,8 +2169,8 @@ function renderPStats() {
   }
   if (vs.faible.n >= 5 && scoreOf(vs.faible) < .6) tips.push(`Contre des joueurs moins bien classés, tu ne marques que ${Math.round(100 * scoreOf(vs.faible))} % : attention aux gaffes quand tu te crois au-dessus.`);
   if ((lossHow.resigned || 0) / L >= .5) tips.push(`Tu abandonnes dans ${pct(lossHow.resigned, all.l)} % de tes défaites : à ton niveau, se battre jusqu'au bout rapporte souvent des points.`);
-  const worst = openingRows().filter(r => r.n >= 4).sort((a, b) => scoreOf(a) - scoreOf(b))[0];
-  if (worst && scoreOf(worst) < .4) tips.push(`Ta pire ouverture : <b>${esc(worst.name)}</b> avec les ${PROF.opColor === 'w' ? 'Blancs' : 'Noirs'} (${Math.round(100 * scoreOf(worst))} % sur ${worst.n} parties).`);
+  const worst = openingTree().flatMap(x => x.kids).filter(r => r.n >= 4).sort((a, b) => scoreOf(a) - scoreOf(b))[0];
+  if (worst && scoreOf(worst) < .4) tips.push(`Ta pire ligne avec les ${PROF.opColor === 'w' ? 'Blancs' : 'Noirs'} : <b>${esc(worst.line)}</b> (${esc(topNames(worst, 1))}) — ${Math.round(100 * scoreOf(worst))} % sur ${worst.n} parties.`);
   $('#pStats').innerHTML = `<div class="sec"><h4>Résultats sur tes ${gs.length} dernières parties</h4>${row('Toutes', all)}${row('Avec les Blancs', byCol.w)}${row('Avec les Noirs', byCol.b)}`
     + `${row('Contre plus fort (+50)', vs.fort)}${row('Contre niveau égal', vs.egal)}${row('Contre moins fort (−50)', vs.faible)}`
     + (accN ? `<p class="muted">Précision moyenne donnée par chess.com : <b>${(accS / accN).toFixed(1)} %</b> (sur les ${accN} parties que tu as fait analyser sur chess.com ; la précision Stockfish plus bas est calculée ici, avec la formule de Lichess)</p>` : '') + '</div>'
@@ -2169,36 +2180,63 @@ function renderPStats() {
     + (tips.length ? `<div class="sec"><h4>💡 Conseils</h4><ul class="tips">${tips.map(t => `<li>${t}</li>`).join('')}</ul></div>` : '');
 }
 
-function openingRows() {
-  const detail = $('#pOpDetail').checked, m = new Map();
+// les 2 premiers demi-coups d'une partie, lus dans son PGN (gardés en mémoire)
+const FIRST2 = new WeakMap();
+function first2(G) {
+  if (!FIRST2.has(G)) {
+    const body = (G.pgn || '').replace(/^\[.*\]\s*$/gm, ' ').replace(/\{[^}]*\}/g, ' ').replace(/\([^)]*\)/g, ' ').replace(/\$\d+/g, ' ');
+    FIRST2.set(G, body.split(/\s+/).map(t => t.replace(/^\d+\.+/, '')).filter(t => t && !/^(1-0|0-1|1\/2-1\/2|\*)$/.test(t)).slice(0, 2));
+  }
+  return FIRST2.get(G);
+}
+// Arbre à 2 niveaux, comme l'explorateur de Lichess : 1er coup des Blancs, puis réponse des Noirs.
+// Avec les Blancs : ton coup → sa réponse ; avec les Noirs : son coup → ta réponse.
+function openingTree() {
+  const detail = $('#pOpDetail').checked, top = new Map();
+  const node = (map, key, san, line) => { if (!map.has(key)) map.set(key, { key, san, line, n: 0, w: 0, d: 0, l: 0, games: [], names: new Map(), kids: new Map() }); return map.get(key); };
   for (const G of PROF.games) {
     if (userColor(G) !== PROF.opColor) continue;
-    const name = detail ? (G.eco || 'Inconnue') : family(G.eco);
-    if (!m.has(name)) m.set(name, { name, n: 0, w: 0, d: 0, l: 0, games: [] });
-    const r = m.get(name), res = resultFor(G, PROF.opColor); r.n++; r[res[0]]++; r.games.push(G);
+    const [a, b] = first2(G), res = resultFor(G, PROF.opColor), name = detail ? (G.eco || 'Inconnue') : family(G.eco);
+    const n1 = node(top, a || '?', a, a ? `1.${a}` : '?');
+    const n2 = node(n1.kids, `${a || '?'} ${b || '-'}`, b, b ? `1.${a} ${b}` : `1.${a || '?'} (rien ensuite)`);
+    for (const x of [n1, n2]) { x.n++; x[res[0]]++; x.games.push(G); x.names.set(name, (x.names.get(name) || 0) + 1); }
   }
-  // noms tronqués par chess.com (« Scotch », « Pirc »…) : on les range avec la famille qui commence pareil
-  if (!detail) for (const r of [...m.values()]) {
-    if (/ (Defense|Opening|Game|Gambit|Attack|System)$/.test(r.name)) continue;
-    const host = [...m.values()].find(x => x !== r && x.name.startsWith(r.name + ' '));
-    if (host) { for (const k of ['n', 'w', 'd', 'l']) host[k] += r[k]; host.games.push(...r.games); m.delete(r.name); }
+  const sorted = m => [...m.values()].sort((x, y) => y.n - x.n);
+  return sorted(top).map(x => ({ ...x, kids: sorted(x.kids) }));
+}
+// noms d'ouverture chess.com d'un nœud, les plus fréquents d'abord
+function topNames(r, k = 3) {
+  const m = new Map(r.names);
+  // noms tronqués par chess.com (« Scotch », « Pirc »…) : rangés avec le nom complet qui commence pareil
+  for (const [nm, c] of [...m]) {
+    if (/ (Defense|Opening|Game|Gambit|Attack|System)$/.test(nm)) continue;
+    const host = [...m.keys()].find(x => x !== nm && x.startsWith(nm + ' '));
+    if (host) { m.set(host, m.get(host) + c); m.delete(nm); }
   }
-  return [...m.values()].sort((a, b) => b.n - a.n);
+  const xs = [...m].sort((a, b) => b[1] - a[1]), s = xs.slice(0, k).map(([nm, c]) => xs.length > 1 && k > 1 ? `${nm} ${c}` : nm).join(' · ');
+  return xs.length > k ? `${s} · +${xs.length - k} autre${xs.length - k > 1 ? 's' : ''}` : s;
 }
 function renderOpenings() {
-  const rows = openingRows();
-  if (!rows.length) { $('#pOpen').innerHTML = '<p class="muted">Aucune partie de ce côté.</p>'; $('#pOpGamesCard').classList.add('hidden'); return; }
+  const tree = openingTree(), w = PROF.opColor === 'w';
+  if (!tree.length) { $('#pOpen').innerHTML = '<p class="muted">Aucune partie de ce côté.</p>'; $('#pOpGamesCard').classList.add('hidden'); return; }
   const accOf = r => { const xs = r.games.map(G => PROF.A.get(G.key)).filter(Boolean).map(A => userAcc(A)); return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null; };
-  $('#pOpen').innerHTML = rows.map((r, k) => { const a = accOf(r);
-    return `<div class="brow click${PROF.opSel === r.name ? ' on' : ''}" data-k="${k}" title="${r.w} V · ${r.d} N · ${r.l} D${a != null ? ` · précision ${a.toFixed(0)} %` : ''}"><span>${esc(r.name)} <span class="muted">(${r.n})</span></span>${wdlBar(r.w, r.d, r.l)}<span class="v">${Math.round(100 * scoreOf(r))} %</span></div>`; }).join('')
-    + '<p class="muted">Pourcentage = score (victoire 1, nulle ½). Clique sur une ouverture pour voir les parties.</p>';
-  $('#pOpen').querySelectorAll('.brow').forEach(d => d.onclick = () => { PROF.opSel = rows[+d.dataset.k].name; renderOpenings(); });
-  const sel = rows.find(r => r.name === PROF.opSel);
+  const all = [];
+  const row = (r, lvl) => { const k = all.push(r) - 1, a = accOf(r);
+    const mv = r.san ? `${lvl === 1 ? '1.' : '1…'}${fig(r.san)}` : (lvl === 1 ? '?' : '<span class="muted">(rien ensuite)</span>');
+    const who = lvl === 1 ? (w ? 'toi' : 'lui') : (w ? 'lui' : 'toi');
+    return `<div class="brow click l${lvl}${PROF.opSel === r.key ? ' on' : ''}" data-k="${k}" title="${r.w} V · ${r.d} N · ${r.l} D${a != null ? ` · précision ${a.toFixed(0)} %` : ''}">`
+      + `<span>${mv} <span class="muted">(${r.n})</span>${lvl === 1 ? ` <span class="opwho">${who}</span>` : ''}${lvl === 2 ? `<span class="opn muted">${esc(topNames(r))}</span>` : ''}</span>`
+      + `${wdlBar(r.w, r.d, r.l)}<span class="v">${Math.round(100 * scoreOf(r))} %</span></div>`; };
+  $('#pOpen').innerHTML = `<p class="muted" style="margin:4px 0 2px">${w ? 'Ton 1<sup>er</sup> coup, puis ce que l\'adversaire répond :' : 'Le 1<sup>er</sup> coup de l\'adversaire, puis ce que tu réponds :'}</p>`
+    + tree.map(r => row(r, 1) + r.kids.map(x => row(x, 2)).join('')).join('')
+    + '<p class="muted">Pourcentage = ton score (victoire 1, nulle ½). En petit : le nom que chess.com donne à ces parties. Clique sur une ligne pour voir les parties.</p>';
+  $('#pOpen').querySelectorAll('.brow').forEach(d => d.onclick = () => { PROF.opSel = all[+d.dataset.k].key; renderOpenings(); });
+  const sel = all.find(r => r.key === PROF.opSel);
   $('#pOpGamesCard').classList.toggle('hidden', !sel);
   if (sel) {
-    $('#pOpGamesTitle').textContent = `${sel.name} — ${sel.n} partie(s)`;
+    $('#pOpGamesTitle').textContent = `${sel.line} — ${sel.n} partie(s)`;
     $('#pOpGames').innerHTML = sel.games.map((G, i) => { const c = userColor(G), opp = c === 'w' ? G.black : G.white, res = resultFor(G, c);
-      return `<div class="grow" data-i="${i}"><span class="muted">${G.date.toLocaleDateString('fr-FR')}</span><span>${esc(opp.name)} <span class="muted">(${esc(opp.rating)})</span></span>`
+      return `<div class="grow" data-i="${i}"><span class="muted">${G.date.toLocaleDateString('fr-FR')}</span><span>${esc(opp.name)} <span class="muted">(${esc(opp.rating)}) · ${esc(G.eco || '?')}</span></span>`
         + `<span class="${res}">${res === 'win' ? 'Victoire' : res === 'loss' ? 'Défaite' : 'Nulle'}</span><span class="muted">${esc(G.tc)}</span></div>`; }).join('');
     $('#pOpGames').querySelectorAll('.grow').forEach(d => d.onclick = () => loadReview(sel.games[+d.dataset.i]));
   }
@@ -2397,7 +2435,12 @@ mq.addEventListener('change', placeNav); placeNav();
 let rsz; addEventListener('resize', () => { clearTimeout(rsz); rsz = setTimeout(() => boards[curTab]?.redrawAll(), 120); });
 
 for (const [k, d] of Object.entries(ENGINES)) $('#eng').insertAdjacentHTML('beforeend', `<option value="${k}">${d.label}</option>`);
-$('#eng').value = localStorage.getItem('coach2:eng') || 'sf19lite';
+// moteur enregistré qui n'existe plus (ancien Stockfish 10) : on repasse au « Recommandé » avec sa profondeur
+if (!ENGINES[localStorage.getItem('coach2:eng')]) {
+  if (localStorage.getItem('coach2:eng')) localStorage.removeItem('coach2:depth');
+  localStorage.setItem('coach2:eng', 'sf19lite');
+}
+$('#eng').value = localStorage.getItem('coach2:eng');
 $('#depth').value = localStorage.getItem('coach2:depth') || ENGINES[$('#eng').value].depth;
 $('#eng').onchange = () => { $('#depth').value = ENGINES[$('#eng').value].depth; localStorage.setItem('coach2:eng', engKey()); localStorage.setItem('coach2:depth', depthNow()); };
 $('#depth').onchange = () => localStorage.setItem('coach2:depth', depthNow());
