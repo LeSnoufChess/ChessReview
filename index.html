@@ -1378,9 +1378,10 @@ async function onRetryMove(from, to) {
 function renderRetry() {
   const X = R.retry, done = X.state === 'done', P = done ? X.line[X.li] : { fen: X.fen, last: X.last }, ch = new Chess(P.fen);
   const over = ch.isGameOver();
-  // qui peut bouger : pendant la recherche, ton camp ; après « Jouer la position », les deux camps (à la main)
-  // (la position de l'erreur, X.li = 0, se regarde seulement : flèches rouge = coup de la partie, verte = meilleur)
-  const mover = X.state === 'ask' ? (X.busy ? null : X.color) : done && X.play && X.li > 0 && !over ? ch.turn() : null;
+  // qui peut bouger : pendant la recherche, ton camp ; après « Jouer la position », les deux camps (à la main), partout,
+  // y compris revenu sur la position de l'erreur (X.li = 0) pour essayer une autre suite que la solution.
+  // Sans « Jouer la position », une fois trouvée, la position de l'erreur se regarde seulement (flèches rouge / verte).
+  const mover = X.state === 'ask' ? (X.busy ? null : X.color) : done && X.play && !over ? ch.turn() : null;
   const g = R.hist[X.i], gArrow = arrow(uciOf(g), 'red'), atErr = X.fen === R.fens[X.i];
   // pendant la recherche, ton coup de la partie est montré en rouge ; en jouant la position, les flèches du meilleur coup
   const shapes = !done ? (atErr ? [gArrow, ...X.shapes] : [])
@@ -1421,7 +1422,7 @@ function renderRetry() {
       // un seul bouton : « Jouer la position » permet de continuer à la main, puis devient « Recommencer » (retour à l'erreur, à retrouver)
       const playBtn = X.play ? btn('restart', '↺ Recommencer', '', 'Remet cette erreur à son départ')
                              : btn('play', '♟ Jouer la position', '', 'Continue la partie d\'ici à la main (les deux camps), avec la flèche du meilleur coup');
-      s += `<div class="btns" style="margin-top:8px">${playBtn}${btn('add', '➕ Ajouter à mes exos')}${btn('next', X.k + 1 < n ? 'Suivante ▶' : 'Voir le bilan ▶', 'primary')}</div>`;
+      s += `<div class="btns" style="margin-top:8px">${playBtn}${btn('add', '➕ Ajouter l\'erreur à mes exos', '', 'Ajoute la position de l\'erreur (avant ton coup de la partie), même si tu as joué la suite')}${btn('next', X.k + 1 < n ? 'Suivante ▶' : 'Voir le bilan ▶', 'primary')}</div>`;
     } else s += `<div class="btns" style="margin-top:8px">${btn('hint', '💡 Indice')}${btn('sol', '👁 Solution')}${btn('skip', 'Passer ▶')}</div>`;
     s += `<div class="btns" style="margin-top:6px">${X.k > 0 ? btn('prev', '◀ Précédente') : ''}${quit}</div>`;
   }
@@ -1485,23 +1486,114 @@ const THEME_LIST = ['Auto', 'Mat', 'Tactique', 'Défense', 'Ouverture / théorie
 $('#dTheme').innerHTML = THEME_LIST.map(t => `<option>${t}</option>`).join('');
 const dcg = Chessground($('#dBoard'), { viewOnly: true, coordinates: false, animation: { enabled: false } });
 let ADD = null;
-let BANK = []; try { BANK = JSON.parse(localStorage.getItem('coach3:bank') || '[]'); } catch {}
+let BANK = [];
 // exos supprimés (id → date) : sert à propager les suppressions lors de la synchro entre appareils
-let DEL = {}; try { DEL = JSON.parse(localStorage.getItem('coach3:del') || '{}'); } catch {}
-// renvoie false si le navigateur est plein même après avoir vidé le cache des analyses
+let DEL = {};
+
+// ----- Stockage de la banque -----
+// Rangée dans IndexedDB (des centaines de Mo possibles) et non plus dans le localStorage (~5 Mo par site, soit ~2 000 exos).
+// Un enregistrement par exo : on n'écrit que ceux qui ont changé. Si IndexedDB est indisponible, on reste sur le localStorage.
+// Ancien format (localStorage coach3:bank / coach3:del) : recopié tel quel au 1er lancement, refusionné s'il change encore
+// (ancienne version ouverte hors ligne), puis effacé 14 jours après la conversion (la copie IndexedDB fait foi).
+const IDB = { db: null };
+const SAVED = new Map();   // id → { ref, upd } tel qu'enregistré dans IndexedDB
+const DIRTY = new Set();   // exos modifiés sans changer leur date (ex. partie retrouvée sur chess.com)
+let savedDel = '', bankVer = 0;
+const idbReq = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+const idbDone = tx => new Promise((res, rej) => { tx.oncomplete = () => res(); tx.onerror = tx.onabort = () => rej(tx.error || new Error('IndexedDB')); });
+function idbOpen() {
+  const r = indexedDB.open('chess-review', 1);
+  r.onupgradeneeded = () => { r.result.createObjectStore('exos', { keyPath: 'id' }); r.result.createObjectStore('meta'); };
+  // un navigateur qui ne répond pas (mode privé, autre onglet bloquant) : on n'attend pas plus de 8 s
+  let late = false;
+  const ok = idbReq(r).then(db => {
+    if (late) { db.close(); throw new Error('trop tard'); }   // on est déjà passé au localStorage : on ne garde pas la base ouverte
+    // une version plus récente de l'appli, ouverte dans un autre onglet, met la base à jour : on la lui laisse
+    // (cet onglet enregistre alors dans le localStorage, récupéré au prochain chargement)
+    db.onversionchange = () => { db.close(); IDB.db = null; status('⚠️ Chess.review a été mis à jour dans un autre onglet : recharge cette page.'); };
+    return db;
+  });
+  return Promise.race([ok, new Promise((_, rej) => setTimeout(() => { late = true; rej(new Error('IndexedDB ne répond pas')); }, 8000))]);
+}
+function legacyRead() {
+  let b = [], d = {};
+  try { b = JSON.parse(localStorage.getItem('coach3:bank') || '[]'); } catch {}
+  try { d = JSON.parse(localStorage.getItem('coach3:del') || '{}'); } catch {}
+  return { b: Array.isArray(b) ? b : [], d: d && typeof d === 'object' ? d : {} };
+}
+const legacySig = () => hashStr((localStorage.getItem('coach3:bank') || '') + '|' + (localStorage.getItem('coach3:del') || ''));
+const byCreated = (a, b) => (a.created || 0) - (b.created || 0);
+async function loadBank() {
+  try {
+    if (!window.indexedDB) throw new Error("pas d'IndexedDB");
+    const db = await idbOpen(), tx = db.transaction(['exos', 'meta']), mt = tx.objectStore('meta');
+    const [exos, del, mig, sig] = await Promise.all([idbReq(tx.objectStore('exos').getAll()), idbReq(mt.get('del')), idbReq(mt.get('migrated')), idbReq(mt.get('legacySig'))]);
+    BANK = (exos || []).sort(byCreated); DEL = del || {};
+    for (const p of BANK) SAVED.set(p.id, { ref: p, upd: stamp(p) });
+    savedDel = JSON.stringify(DEL); IDB.db = db;
+    const hasLegacy = localStorage.getItem('coach3:bank') != null || localStorage.getItem('coach3:del') != null;
+    if (!mig) {   // 1er lancement de cette version : on recopie l'ancienne banque telle quelle
+      const L = legacyRead(); if (L.b.length || Object.keys(L.d).length) { BANK = L.b.slice().sort(byCreated); DEL = { ...L.d }; }
+      await persist({ migrated: Date.now(), legacySig: legacySig() });
+    } else if (hasLegacy && legacySig() !== sig) {   // une ancienne version a encore écrit dans le localStorage : on récupère
+      const L = legacyRead(); ({ bank: BANK, del: DEL } = mergeBanks(BANK, L.b, DEL, L.d));
+      await persist({ legacySig: legacySig() });
+    } else if (hasLegacy && Date.now() - mig > 14 * 864e5) {   // conversion ancienne et confirmée : on libère la place
+      localStorage.removeItem('coach3:bank'); localStorage.removeItem('coach3:del');
+      await persist({ legacySig: legacySig() });
+    }
+  } catch (e) {
+    console.warn('Banque dans le localStorage :', e);
+    IDB.db = null; SAVED.clear(); const L = legacyRead(); BANK = L.b; DEL = L.d;
+    // rien n'est perdu (les exos restent dans IndexedDB, et la synchro ne fait qu'ajouter), mais la liste peut être vide ou ancienne
+    if (window.indexedDB) IDB.warn = "⚠️ Tes exos enregistrés n'ont pas pu être lus (le navigateur ne répond pas) : ferme les autres onglets Chess.review et recharge la page. Rien n'est perdu.";
+  }
+  bankVer++;
+}
+// écrit dans IndexedDB les exos ajoutés, modifiés ou supprimés depuis la dernière fois (et les suppressions, et `meta`)
+function persist(meta = {}) {
+  const db = IDB.db; if (!db) return Promise.resolve();
+  const put = [], ids = new Set();
+  for (const p of BANK) { ids.add(p.id); const s = SAVED.get(p.id); if (!s || s.ref !== p || s.upd !== stamp(p) || DIRTY.has(p)) put.push(p); }
+  const gone = [...SAVED.keys()].filter(id => !ids.has(id)), delS = JSON.stringify(DEL), delCh = delS !== savedDel;
+  if (!put.length && !gone.length && !delCh && !Object.keys(meta).length) { DIRTY.clear(); return Promise.resolve(); }
+  // la transaction copie les valeurs dès maintenant : les enregistrements suivants partent de cet état
+  let tx; try { tx = db.transaction(['exos', 'meta'], 'readwrite'); } catch (e) { return Promise.reject(e); }   // base fermée entre-temps
+  DIRTY.clear();
+  const st = tx.objectStore('exos'), mt = tx.objectStore('meta');
+  for (const p of put) { st.put(p); SAVED.set(p.id, { ref: p, upd: stamp(p) }); }
+  for (const id of gone) { st.delete(id); SAVED.delete(id); }
+  if (delCh) { mt.put(DEL, 'del'); savedDel = delS; }
+  for (const k in meta) mt.put(meta[k], k);
+  return idbDone(tx).catch(e => {   // échec : on oublie ce qu'on croyait écrit, le prochain enregistrement réessaiera
+    for (const p of put) SAVED.delete(p.id); for (const id of gone) SAVED.set(id, { ref: null, upd: -1 }); savedDel = '';
+    throw e;
+  });
+}
+// renvoie false si l'enregistrement a échoué tout de suite (localStorage plein même sans le cache des analyses)
 function saveBank(changed = true) {
-  const s = JSON.stringify(BANK), write = () => { localStorage.setItem('coach3:bank', s); localStorage.setItem('coach3:del', JSON.stringify(DEL)); };
+  bankVer++;
   let ok = true;
-  try { write(); }
-  catch {
-    for (const k of Object.keys(localStorage)) if (k.startsWith(EVP)) localStorage.removeItem(k);
-    try { write(); } catch { ok = false; toast("⚠️ Navigateur plein : la banque n'a pas pu être enregistrée"); }
+  if (IDB.db) persist().catch(e => { console.warn(e); toast("⚠️ La banque n'a pas pu être enregistrée sur cet appareil"); });
+  else {
+    const s = JSON.stringify(BANK), write = () => { localStorage.setItem('coach3:bank', s); localStorage.setItem('coach3:del', JSON.stringify(DEL)); };
+    try { write(); }
+    catch {
+      for (const k of Object.keys(localStorage)) if (k.startsWith(EVP)) localStorage.removeItem(k);
+      try { write(); } catch { ok = false; toast("⚠️ Navigateur plein : la banque n'a pas pu être enregistrée"); }
+    }
   }
   $('#bankCount').textContent = BANK.length ? `(${BANK.length})` : '';
   if (changed && ok) syncSoon();
   return ok;
 }
-const inBank = fen => BANK.some(p => epd(p.fen) === epd(fen));
+// positions de la banque (recalculées seulement quand la banque change)
+let inBankC = { ver: -1, set: null };
+const inBank = fen => {
+  if (inBankC.ver !== bankVer || !inBankC.set) inBankC = { ver: bankVer, set: new Set(BANK.map(p => epd(p.fen))) };
+  return inBankC.set.has(epd(fen));
+};
+await loadBank();
 
 function openAdd(o) {
   ADD = o; $('#dSave').disabled = false; const ch = new Chess(o.fen), c = ch.turn();
@@ -1557,6 +1649,7 @@ $('#sfReply').onchange = () => {
   }
 };
 
+let bLim = 300;   // lignes affichées dans la liste des exos
 function renderBank() {
   const themes = [...new Set(BANK.map(p => p.theme))];
   const fv = $('#bFilter').value || 'all';
@@ -1564,10 +1657,14 @@ function renderBank() {
   const f = $('#bFilter').value, todo = $('#bTodo').checked;
   bOrder = BANK.filter(p => (f === 'all' || p.theme === f) && (!todo || p.last !== 'ok'));
   if (T) bIdx = bOrder.findIndex(p => p.id === T.p.id);
-  $('#bList').innerHTML = bOrder.length ? bOrder.map((p, i) =>
+  // des milliers d'exos : on n'affiche que les premiers (et toujours celui en cours), « Afficher plus » pour la suite
+  const shown = bOrder.slice(0, Math.max(bLim, bIdx + 1)), rest = bOrder.length - shown.length;
+  $('#bList').innerHTML = bOrder.length ? shown.map((p, i) =>
     `<div class="prow${T && T.p.id === p.id ? ' on' : ''}" data-i="${i}"><span>${p.last === 'ok' ? '✅' : p.last === 'ko' ? '❌' : '⬜'} ${esc(p.title)} <span class="muted">· ${esc(p.theme)}</span></span>`
     + `<span class="muted">${p.ok}/${p.tries}</span><button class="del" data-id="${p.id}" title="Supprimer">✕</button></div>`).join('')
+    + (rest > 0 ? `<button class="small" id="bMore" style="margin:6px 0">Afficher plus (${rest} autre${rest > 1 ? 's' : ''})</button>` : '')
     : '<p class="muted">Aucun exo ici pour l\'instant.</p>';
+  $('#bMore')?.addEventListener('click', () => { bLim = shown.length + 300; renderBank(); });
   $('#bList').querySelectorAll('.prow').forEach(d => d.onclick = e => { if (e.target.classList.contains('del')) return; tGo(+d.dataset.i); });
   $('#bList').querySelectorAll('.del').forEach(b => b.onclick = () => {
     const p = BANK.find(x => x.id === b.dataset.id); if (!p || !confirm(`Supprimer l'exo « ${p.title} » ?`)) return;
@@ -1587,7 +1684,7 @@ function tGo(i) {
 }
 $('#tNext').onclick = () => {
   // l'exo en cours peut avoir quitté la liste (filtre « pas encore réussis » après l'avoir réussi) : on prend celui qui venait après lui
-  if (T && bIdx < 0) { const at = BANK.findIndex(p => p.id === T.p.id), nx = bOrder.findIndex(p => BANK.indexOf(p) > at); return tGo(nx < 0 ? 0 : nx); }
+  if (T && bIdx < 0) { const pos = new Map(BANK.map((p, k) => [p, k])), at = BANK.findIndex(p => p.id === T.p.id), nx = bOrder.findIndex(p => pos.get(p) > at); return tGo(nx < 0 ? 0 : nx); }
   tGo(bIdx + 1);
 };
 // tirage au hasard : chaque exo du filtre sort une fois avant qu'un tirage recommence (jamais 2 fois de suite le même)
@@ -1630,7 +1727,7 @@ async function backfillGame(p) {
     const G = normChesscom(g), c = new Chess(); c.loadPgn(G.pgn); const hist = c.history({ verbose: true });
     const k = hist.findIndex(h => epd(h.before) === epd(p.fen)); if (k < 0) return;
     const ctx = gameCtx(G, hist, parseClocks(G.pgn, hist.length), k);
-    Object.assign(p, { players: ctx.players, clocks: ctx.clocks, game: ctx.game }); saveBank();
+    Object.assign(p, { players: ctx.players, clocks: ctx.clocks, game: ctx.game }); DIRTY.add(p); saveBank();
     if (T?.p === p) { T.g = buildGame(p); if (!T.busy) tRender(); }
   } catch (e) { console.warn('backfill', e); }
 }
@@ -1935,9 +2032,10 @@ $('#bFile').onchange = async () => {
     const j = JSON.parse(await f.text()), arr = Array.isArray(j) ? j : j?.bank;   // export, ou copie du Gist
     if (!Array.isArray(arr)) throw new Error();
     // un exo importé compte comme « modifié maintenant » : sinon la synchro le re-supprimerait s'il avait été effacé avant
-    let n = 0; for (const p of arr) if (p?.fen && p?.line && !BANK.some(x => x.id === p.id || epd(x.fen) === epd(p.fen))) {
+    const ids = new Set(BANK.map(x => x.id)), pos = new Set(BANK.map(x => epd(x.fen)));   // (des milliers d'exos : pas de recherche une par une)
+    let n = 0; for (const p of arr) if (p?.fen && p?.line && !ids.has(p.id) && !pos.has(epd(p.fen))) {
       if (!p.id) p.id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-      p.upd = Date.now(); delete DEL[p.id]; BANK.push(p); n++;
+      p.upd = Date.now(); delete DEL[p.id]; BANK.push(p); ids.add(p.id); pos.add(epd(p.fen)); n++;
     }
     saveBank(); renderBank(); toast(`${n} exo(s) importé(s).`);
   } catch { toast("⚠️ Fichier illisible."); }
@@ -2315,7 +2413,52 @@ function renderEngineStats() {
 }
 
 // ======================= Synchro de la banque via un Gist GitHub =======================
+// La banque est répartie dans NB fichiers du même Gist (chaque exo va toujours dans le même, d'après son identifiant),
+// compressés (gzip, en base64). Ainsi chaque fichier reste petit même avec des dizaines de milliers d'exos,
+// et une synchro ne renvoie que les fichiers qui ont changé. NB ne doit plus jamais changer.
+// GFILE = l'ancien fichier unique (version 1) : gardé vide comme repère. Une ancienne version de l'appli y réécrit
+// sa banque ; on la récupère puis on le revide.
 const GH = 'https://api.github.com', GFILE = 'chess-coach-banque.json';
+const NB = 16, bucketName = k => `chess-review-exos-${String(k).padStart(2, '0')}.json`;
+const GSTUB = JSON.stringify({ app: 'chess-coach', v: 1, note: "Banque déplacée dans les fichiers chess-review-exos-XX.json : mets l'appli Chess.review à jour.", bank: [], del: {} });
+function h64(s) {   // empreinte du contenu (2 × 32 bits), pour savoir si un fichier a changé sans tout comparer
+  let a = 5381, b = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); a = ((a << 5) + a + c) | 0; b = Math.imul(b ^ c, 16777619); }
+  return (a >>> 0).toString(36) + '.' + (b >>> 0).toString(36);
+}
+const bucketOf = id => { const s = String(id); let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0; return (h >>> 0) % NB; };
+const CANZ = typeof CompressionStream === 'function' && typeof DecompressionStream === 'function';
+async function gzip64(s) {
+  const b = new Uint8Array(await new Response(new Blob([s]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
+  let bin = ''; for (let i = 0; i < b.length; i += 0x8000) bin += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+async function gunzip64(t) {
+  const bin = atob(t), b = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i);
+  return new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+}
+const BAD = () => new Error("le Gist est illisible, rien n'a été modifié (réessaie plus tard)");
+async function readGistFile(f) {
+  if (!f.truncated && f.content != null) return f.content;
+  const r = await getRetry(f.raw_url, {}, 'GitHub'); if (!r.ok) throw new Error(`lecture du Gist impossible (erreur ${r.status}), rien n'a été modifié`);
+  return r.text();
+}
+// une part de la banque → { json: texte normalisé {"bank":[…],"del":{…}}, d: son contenu }
+async function decodePart(txt) {
+  let j; try { j = JSON.parse(txt); } catch { throw BAD(); }
+  let json;
+  if (j.z === 'gzip') {
+    if (!CANZ) throw new Error("ce navigateur est trop ancien pour lire la banque en ligne (mets-le à jour), rien n'a été modifié");
+    try { json = await gunzip64(j.data); } catch { throw BAD(); }
+  } else json = JSON.stringify({ bank: j.bank, del: j.del });
+  let d; try { d = JSON.parse(json); } catch { throw BAD(); }
+  if (!d || !Array.isArray(d.bank) || !d.del || typeof d.del !== 'object') throw new Error("le Gist n'a pas le bon format, rien n'a été modifié");
+  return { json, d };
+}
+async function encodePart(json, k) {
+  const head = { app: 'chess-review', v: 2, part: k, of: NB };
+  return CANZ ? JSON.stringify({ ...head, z: 'gzip', data: await gzip64(json) }) : JSON.stringify({ ...head, ...JSON.parse(json) });
+}
 const ghToken = () => localStorage.getItem('coach:ghToken') || '';
 async function gh(path, opt = {}) {
   const r = await getRetry(GH + path, { ...opt, headers: { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + ghToken(),
@@ -2328,7 +2471,7 @@ async function gh(path, opt = {}) {
   if (!r.ok) throw fail('erreur GitHub ' + r.status);
   return r.json();
 }
-const stamp = p => p.upd || p.created || 0;
+function stamp(p) { return p.upd || p.created || 0; }   // (fonction : sert dès le chargement de la banque)
 // fusion : on garde la version la plus récente de chaque exo, et on applique les suppressions faites ailleurs
 function mergeBanks(a, b, delA, delB) {
   const del = { ...delB }; for (const k in delA) del[k] = Math.max(del[k] || 0, delA[k]);
@@ -2343,6 +2486,7 @@ function mergeBanks(a, b, delA, delB) {
   return { bank: bank.reverse(), del };
 }
 let syncing = null, syncT = null;
+const RC = new Map(), LC = new Map();   // empreintes des parts vues en ligne / écrites à la dernière synchro réussie
 function syncSoon() { if (ghToken() && $('#ghAuto').checked) { clearTimeout(syncT); syncT = setTimeout(() => syncNow(true), 2500); } }
 async function syncNow(quiet = false) {
   if (!ghToken()) { $('#ghMsg').textContent = "Colle d'abord ton jeton GitHub."; return; }
@@ -2358,31 +2502,56 @@ async function syncNow(quiet = false) {
       if (!id) {   // 1re fois sur cet appareil : on cherche un Gist déjà créé par un autre appareil
         for (let page = 1; page <= 5 && !id; page++) {
           const list = await gh(`/gists?per_page=100&page=${page}`);
-          id = list.find(g => g.files?.[GFILE])?.id; if (list.length < 100) break;
+          id = list.find(g => g.files?.[GFILE] || g.files?.[bucketName(0)])?.id; if (list.length < 100) break;
         }
         if (id) g = await gh('/gists/' + id);
       }
-      const f = g?.files?.[GFILE];
-      if (f) {
-        // contenu illisible (coupure, erreur serveur) : on arrête tout plutôt que d'écraser la banque en ligne
-        let txt = f.content;
-        if (f.truncated) { const r = await getRetry(f.raw_url, {}, 'GitHub'); if (!r.ok) throw new Error(`lecture du Gist impossible (erreur ${r.status}), rien n'a été modifié`); txt = await r.text(); }
-        try { remote = JSON.parse(txt); } catch { throw new Error("le Gist est illisible, rien n'a été modifié (réessaie plus tard)"); }
-        if (!Array.isArray(remote.bank)) throw new Error("le Gist n'a pas le bon format, rien n'a été modifié");
+      // lecture : contenu illisible (coupure, erreur serveur) → on arrête tout plutôt que d'écraser la banque en ligne
+      const files = g?.files || {}, rBank = [], rDel = {}, rjh = new Map(), rcNew = new Map();
+      const addDel = d => { for (const x in d) rDel[x] = Math.max(rDel[x] || 0, d[x]); };
+      let legacy = false;
+      if (files[GFILE]) {   // ancien fichier unique : rempli par une ancienne version de l'appli ?
+        let j; try { j = JSON.parse(await readGistFile(files[GFILE])); } catch (e) { throw e.message?.startsWith('lecture') ? e : BAD(); }
+        if (!Array.isArray(j?.bank)) throw new Error("le Gist n'a pas le bon format, rien n'a été modifié");
+        if (j.bank.length || Object.keys(j.del || {}).length) { legacy = true; rBank.push(...j.bank); addDel(j.del || {}); }
       }
-      const before = JSON.stringify([BANK, DEL]);
-      const { bank, del } = mergeBanks(BANK, remote.bank || [], DEL, remote.del || {});
-      const payload = JSON.stringify({ app: 'chess-coach', v: 1, saved: new Date().toISOString(), bank, del }, null, 1);
-      const remoteSame = JSON.stringify([remote.bank || [], remote.del || {}]) === JSON.stringify([bank, del]);
-      if (!id) id = (await gh('/gists', { method: 'POST', body: JSON.stringify({ description: "Chess.review — ma banque d'exos", public: false, files: { [GFILE]: { content: payload } } }) })).id;
-      else if (!remoteSame) await gh('/gists/' + id, { method: 'PATCH', body: JSON.stringify({ files: { [GFILE]: { content: payload } } }) });
+      for (let k = 0; k < NB; k++) {
+        const f = files[bucketName(k)]; if (!f) continue;
+        const txt = await readGistFile(f), th = h64(txt), c = RC.get(k);
+        if (c && c.th === th) { rjh.set(k, c.jh); continue; }   // inchangée depuis la dernière synchro : déjà dans la banque locale
+        const { json, d } = await decodePart(txt), jh = h64(json);
+        rjh.set(k, jh); rcNew.set(k, { th, jh }); rBank.push(...d.bank); addDel(d.del);
+      }
+      const ver0 = bankVer;
+      const { bank, del } = mergeBanks(BANK, rBank, DEL, rDel);
+      // écriture : on répartit la banque fusionnée en NB parts et on ne renvoie que celles qui diffèrent de celles en ligne
+      const parts = Array.from({ length: NB }, () => ({ bank: [], del: {} }));
+      for (const p of bank) parts[bucketOf(p.id)].bank.push(p);
+      for (const x of Object.keys(del).sort()) parts[bucketOf(x)].del[x] = del[x];
+      const out = {}, lcNew = new Map();
+      for (let k = 0; k < NB; k++) {
+        const P = parts[k]; P.bank.sort((a, b) => String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0);
+        const sig = P.bank.map(p => p.id + ':' + stamp(p)).join(',') + '|' + Object.entries(P.del).join(',');
+        const c = LC.get(k); let json = null, jh;
+        if (c && c.sig === sig) jh = c.jh; else { json = JSON.stringify(P); jh = h64(json); }
+        lcNew.set(k, { sig, jh });
+        if (jh !== rjh.get(k)) { const content = await encodePart(json ?? JSON.stringify(P), k); out[bucketName(k)] = { content }; rcNew.set(k, { th: h64(content), jh }); }
+      }
+      if (legacy) out[GFILE] = { content: GSTUB };   // l'ancien fichier est récupéré : on le revide
+      // un seul envoi pour tous les fichiers : GitHub les écrit tous ou aucun
+      if (!id) id = (await gh('/gists', { method: 'POST', body: JSON.stringify({ description: "Chess.review — ma banque d'exos", public: false, files: { [GFILE]: { content: GSTUB }, ...out } }) })).id;
+      else if (Object.keys(out).length) await gh('/gists/' + id, { method: 'PATCH', body: JSON.stringify({ files: out }) });
       localStorage.setItem('coach:gistId', id);
+      for (const [k, v] of rcNew) RC.set(k, v);
+      for (const [k, v] of lcNew) LC.set(k, v);
       // un exo ajouté, réussi ou supprimé PENDANT l'envoi n'est pas dans « bank » : on le refusionne au lieu de l'écraser,
       // et on relance une synchro pour l'envoyer aussi
-      const changedDuring = JSON.stringify([BANK, DEL]) !== before;
-      ({ bank: BANK, del: DEL } = changedDuring ? mergeBanks(BANK, bank, DEL, del) : { bank, del });
-      if (changedDuring) setTimeout(() => syncSoon(), 0);
-      if (JSON.stringify([BANK, DEL]) !== before) {
+      const changedDuring = bankVer !== ver0;
+      const sameBank = bank.length === BANK.length && bank.every((p, i) => p === BANK[i]);
+      const dk = Object.keys(del), sameDel = dk.length === Object.keys(DEL).length && dk.every(x => del[x] === DEL[x]);
+      if (changedDuring) { ({ bank: BANK, del: DEL } = mergeBanks(BANK, bank, DEL, del)); setTimeout(() => syncSoon(), 0); }
+      else if (!sameBank || !sameDel) { BANK = bank; DEL = del; }
+      if (changedDuring || !sameBank || !sameDel) {
         saveBank(false);
         if (T && !BANK.some(p => p.id === T.p.id)) T = null; else if (T) T.p = BANK.find(p => p.id === T.p.id);
         renderBank(); renderScanList();
@@ -2466,11 +2635,13 @@ function onUserChange() {
 $('#user').addEventListener('change', onUserChange);
 $('#user').addEventListener('keydown', e => { if (e.key === 'Enter') { onUserChange(); showTab('review'); $('#rLoadGames').click(); } });
 renderGameList(); renderBank(); renderScanList(); saveBank();
-status("Entre ton pseudo en haut, puis « Charger mes dernières parties » pour analyser une partie.");
+status(IDB.warn || "Entre ton pseudo en haut, puis « Charger mes dernières parties » pour analyser une partie.");
 setTimeout(() => loadBook().catch(() => status("⚠️ Livre d'ouvertures indisponible (pas de connexion ?) : les coups théoriques ne seront pas marqués.")), 300);
 // application installable (voir sw.js) ; sans effet si le fichier est ouvert directement depuis le disque
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
-window.__coach = { PROF, eng, mergeBanks, syncNow, get R() { return R; }, get T() { return T; }, get BANK() { return BANK; }, get CANDS() { return CANDS; }, loadReview, normPgn, openAdd, showTab };
+window.__coach = { PROF, eng, mergeBanks, syncNow, get R() { return R; }, get T() { return T; }, get BANK() { return BANK; }, get CANDS() { return CANDS; }, loadReview, normPgn, openAdd, showTab,
+  // (tests de la banque et de la synchro)
+  get DEL() { return DEL; }, setBank(b, d = DEL) { BANK = b; DEL = d; }, saveBank, persist, renderBank, IDB, RC, LC, NB, bucketOf, encodePart, decodePart };
 </script>
 </body>
 </html>
